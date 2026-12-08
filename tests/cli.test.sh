@@ -329,8 +329,26 @@ EOF
 
 real() {
   PATH="$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$FIX/no-default" \
+    CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$FIX/no-claude}" \
     AGENT_RELAY_T3_SETTINGS="$FIX/t3-settings.json" "$CLI" "$@"
 }
+
+# The active agent: newest activity in the last two hours, else the default.
+ACT="$FIX/active"; mkdir -p "$ACT/claude/projects/-p" "$ACT/state"; echo opencode >"$ACT/default"
+active() {
+  PATH="$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$ACT/default" \
+    CLAUDE_CONFIG_DIR="$ACT/claude" AGENT_RELAY_OPENCODE_DB="$ACT/none.db" AGENT_RELAY_PI_SESSIONS="$ACT/none" \
+    AGENT_RELAY_STATE="$ACT/state" "$CLI" status --json | jq -r .current
+}
+check "active: no recent session means the default agent" '[[ $(active) == opencode ]]'
+echo '{}' >"$ACT/claude/projects/-p/s.jsonl"
+check "active: the agent with a recent session wins over the default" '[[ $(active) == claude ]]'
+touch -d "3 hours ago" "$ACT/claude/projects/-p/s.jsonl"
+check "active: a session older than two hours does not count" '[[ $(active) == opencode ]]'
+touch -d "10 minutes ago" "$ACT/claude/projects/-p/s.jsonl"
+jq -nc --arg at "$(date -u -d "1 minute ago" +%Y-%m-%dT%H:%M:%SZ)" '{at: $at, from: "claude", to: "agy"}' >"$ACT/state/handoffs.jsonl"
+echo 'not json' >>"$ACT/state/handoffs.jsonl"
+check "active: a newer handoff makes its target active" '[[ $(active) == agy ]]'
 # Waits for a stub to be called, since launches run in the background.
 called() { local i; for i in $(seq 40); do [[ -s $CALLS/$1 ]] && return 0; sleep 0.05; done; return 1; }
 # Waits a moment, then makes sure a stub was never called.

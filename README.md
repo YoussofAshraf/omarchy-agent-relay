@@ -6,6 +6,10 @@ An Omarchy shell plugin. When the coding agent you use nears its usage limit,
 the bar icon turns red, and you can hand the task to another agent. The next
 agent starts with a written handoff, so you don't have to explain the work again.
 
+The active agent is the one you used most recently in the last two hours: the
+newest Claude Code, opencode or pi session, or the agent the last handoff went
+to. With no recent activity it is Omarchy's default agent.
+
 ## What a handoff contains
 
 `.relay/handoff.md` in the project folder, with:
