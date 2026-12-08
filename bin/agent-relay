@@ -1,0 +1,888 @@
+#!/bin/bash
+
+# Agent Relay: when the coding agent you are using nears its usage limit, hand
+# the task to another agent with a written handoff, so it continues where the
+# first one stopped.
+#
+# It only reads files: Omarchy's usage records (written by the Agents panel),
+# the agent's own session transcript, and git. It never calls a model or an
+# API. Mock mode swaps in two fake agents that spend no tokens at all.
+
+set -euo pipefail
+
+VERSION="1.0.0"
+STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
+MOCK_ROOT="$STATE/mock"
+REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
+DEFAULT_AGENT_FILE="${AGENT_RELAY_DEFAULT_AGENT_FILE:-$HOME/.config/omarchy/defaults/agent}"
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+
+MAX_MESSAGES=16
+MAX_MESSAGE_CHARS=1200
+MAX_STATUS_LINES=60
+
+T3_SETTINGS="${AGENT_RELAY_T3_SETTINGS:-${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json}"
+
+mock=false
+threshold=90
+order="claude codex opencode pi"
+via=t3
+
+usage() {
+  cat <<'EOF'
+Usage: agent-relay [--mock] [--threshold N] [--order "a b c"] [--via WHERE] <command>
+
+Commands:
+  status [--json]                 Each agent's usage and the suggested next agent
+  pick [--from ID]                Print the agent a handoff would go to
+  handoff [--from ID] [--to ID] [--dir DIR] [--note TEXT] [--no-launch]
+                                  Write .relay/handoff.md in DIR and open the
+                                  next agent on it
+  log [N]                         The last N handoffs (default 10)
+  transcript [--from ID] [--dir DIR]
+                                  Show what a handoff would take from the
+                                  agent's latest session (claude, opencode, pi)
+  mock setup                      Create two fake agents, mock-alpha and mock-beta
+  mock set ID PERCENT             Set a fake agent's usage
+  mock reset                      Back to the starting mock state
+  mock clean                      Remove everything mock mode created
+
+Options:
+  --mock          Use the fake agents (no model is called, no tokens are spent)
+  --threshold N   Usage percent that counts as "near the limit" (default 90)
+  --order "..."   Agents to prefer as the next one, first to last
+  --via WHERE     Where the next agent opens: t3 (default), desktop or terminal.
+                  Each falls back to the ones after it: T3 Code, then the
+                  agent's desktop app, then the agent's CLI in a terminal.
+EOF
+}
+
+die() { echo "agent-relay: $*" >&2; exit 1; }
+now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# ---------- Agents ----------
+
+# Omarchy names Cursor's harness cursor-agent but its usage record cursor.
+record_id() { [[ $1 == cursor-agent ]] && echo cursor || echo "$1"; }
+
+valid_id() { [[ $1 =~ ^[a-z][a-z0-9-]{0,31}$ ]]; }
+
+# The agents omarchy-agent can open. Usage records also exist for things that
+# aren't agents (local models, ollama), and those can't take over a task.
+KNOWN_AGENTS=" amp agy claude codex copilot crush cursor-agent devin dsh freebuff grok hermes kilo kimi mcode muse omp openclaw opencode ori pi qwen "
+known_agent() { [[ $KNOWN_AGENTS == *" $1 "* ]]; }
+
+usage_dir() { $mock && echo "$MOCK_ROOT/usage" || echo "$REAL_USAGE"; }
+
+installed() {
+  local id=$1
+  if $mock; then [[ $id == mock-* && -f "$MOCK_ROOT/usage/$id.json" ]]; return; fi
+  known_agent "$id" || return 1
+  if command -v omarchy-default-agent >/dev/null 2>&1; then
+    omarchy-default-agent --installed "$id" >/dev/null 2>&1 && return 0
+  fi
+  command -v "$id" >/dev/null 2>&1
+}
+
+current_agent() {
+  local id=""
+  if $mock; then
+    id=$(head -c 64 "$MOCK_ROOT/current" 2>/dev/null || true)
+  else
+    id=$(head -c 64 "$DEFAULT_AGENT_FILE" 2>/dev/null | head -n1 | awk '{print $1}' || true)
+  fi
+  id=${id//[$'\n\r ']/}
+  valid_id "$id" && echo "$id" || echo ""
+}
+
+# The agents to consider: the preferred order first, then any other installed
+# agent that has a usage record.
+candidates() {
+  local seen=" " id
+  if $mock; then
+    for id in mock-alpha mock-beta; do echo "$id"; done
+    return
+  fi
+  for id in $order; do
+    valid_id "$id" && known_agent "$id" || continue
+    [[ $seen == *" $id "* ]] && continue
+    seen+="$id "
+    echo "$id"
+  done
+  local f
+  for f in "$(usage_dir)"/*.json; do
+    [[ -f $f ]] || continue
+    id=$(basename "$f" .json)
+    [[ $id == cursor ]] && id=cursor-agent
+    valid_id "$id" || continue
+    [[ $seen == *" $id "* ]] && continue
+    installed "$id" || continue
+    seen+="$id "
+    echo "$id"
+  done
+}
+
+# One agent as JSON: its highest limit, whether it is installed, and whether
+# that limit is at or over the threshold.
+agent_json() {
+  local id=$1 file inst=false
+  file="$(usage_dir)/$(record_id "$id").json"
+  installed "$id" && inst=true
+  if [[ -f $file ]] && [[ $(stat -c %s "$file") -lt 1048576 ]]; then
+    jq -c --arg id "$id" --argjson installed "$inst" --argjson threshold "$threshold" '
+      def pct: (. // 0) | if type == "number" then (. * 100 | round) else 0 end;
+      ([.limits[]? | select(type == "object")] | map(. + {p: (.percent | pct)}) | max_by(.p)) as $top
+      | {
+          id: $id,
+          name: ((.name // $id) | tostring | .[0:40]),
+          installed: $installed,
+          hasLimits: ($top != null),
+          percent: (if $top then $top.p else 0 end),
+          window: (if $top then (($top.label // $top.title // "") | tostring | .[0:40]) else "" end),
+          resetsAt: (if $top then (($top.resetsAt // "") | tostring | .[0:40]) else "" end),
+          stale: (.limitsStale == true),
+          over: ($top != null and $top.p >= $threshold and (.limitsStale != true))
+        }' "$file" 2>/dev/null && return
+  fi
+  jq -nc --arg id "$id" --argjson installed "$inst" \
+    '{id: $id, name: $id, installed: $installed, hasLimits: false, percent: 0, window: "", resetsAt: "", stale: false, over: false}'
+}
+
+agents_json() {
+  local id out="["
+  while read -r id; do
+    [[ -n $id ]] || continue
+    [[ $out == "[" ]] || out+=","
+    out+=$(agent_json "$id")
+  done < <(candidates)
+  echo "$out]"
+}
+
+# The next agent: the first installed one in the preferred order, other than
+# the one handing off, that is not near its own limit.
+pick_from_json() {
+  local agents=$1 from=$2
+  jq -r --arg from "$from" '
+    [.[] | select(.installed and .id != $from and (.over | not))] | (.[0].id // "")' <<<"$agents"
+}
+
+cmd_status() {
+  local json=false
+  [[ ${1:-} == --json ]] && json=true
+  local agents current next alert
+  agents=$(agents_json)
+  current=$(current_agent)
+  next=$(pick_from_json "$agents" "$current")
+  alert=$(jq -r --arg c "$current" 'any(.[]; .id == $c and .over)' <<<"$agents")
+  if $json; then
+    jq -nc --argjson agents "$agents" --arg current "$current" --arg next "$next" \
+      --argjson alert "$alert" --argjson threshold "$threshold" \
+      --arg mode "$($mock && echo mock || echo real)" --arg version "$VERSION" \
+      --argjson last "$(last_handoff_json)" \
+      '{version: $version, mode: $mode, threshold: $threshold, current: $current, next: $next, alert: $alert, agents: $agents, lastHandoff: $last}'
+    return
+  fi
+  echo "Mode: $($mock && echo mock || echo real)   threshold: ${threshold}%"
+  jq -r --arg c "$current" '.[] |
+    "\(if .id == $c then "*" else " " end) \(.id | .[0:14] | . + (" " * (14 - length)))  " +
+    (if (.installed | not) then "not installed"
+     elif .hasLimits then "\(.percent)% \(.window)\(if .stale then " (stale)" else "" end)\(if .over then "  NEAR LIMIT" else "" end)"
+     else "no limits reported" end)' <<<"$agents"
+  [[ $alert == true ]] && echo "-> $current is near its limit. Next agent: ${next:-none available}"
+  [[ $alert == true ]] || echo "Next agent if you hand off: ${next:-none available}"
+}
+
+cmd_pick() {
+  local from=""
+  [[ ${1:-} == --from ]] && { from=${2:-}; }
+  [[ -n $from ]] || from=$(current_agent)
+  pick_from_json "$(agents_json)" "$from"
+}
+
+# ---------- Transcripts ----------
+
+claude_home() {
+  if $mock; then echo "$MOCK_ROOT/claude"; return; fi
+  if [[ -n ${CLAUDE_CONFIG_DIR:-} ]]; then echo "$CLAUDE_CONFIG_DIR"; return; fi
+  local h=""
+  command -v omarchy-agent-account-home >/dev/null 2>&1 && h=$(omarchy-agent-account-home claude 2>/dev/null || true)
+  echo "${h:-$HOME/.claude}"
+}
+
+# Agents whose sessions Relay can read. For any other agent the handoff is
+# written from the repository state alone.
+reads_sessions() { [[ $1 == claude || $1 == opencode || $1 == pi || $1 == mock-* ]]; }
+
+# opencode keeps its sessions in SQLite.
+opencode_db() {
+  echo "${AGENT_RELAY_OPENCODE_DB:-${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db}"
+}
+
+# Always read-only: Relay never writes to another program's database.
+opencode_sql() {
+  sqlite3 -readonly -bail -cmd '.timeout 2000' "$@" 2>/dev/null
+}
+
+sql_quote() { printf "'%s'" "${1//\'/\'\'}"; }
+
+# The newest top-level, unarchived opencode session, in DIR if one is given,
+# as "TABLE:ID". opencode 2 moved sessions from the session table to
+# session_v2; whichever holds the newer match wins.
+opencode_session() {
+  local dir=${1:-} db where table row best="" best_time=-1
+  db=$(opencode_db)
+  [[ -f $db ]] && command -v sqlite3 >/dev/null 2>&1 || return 0
+  where="parent_id is null and time_archived is null"
+  [[ -n $dir ]] && where+=" and directory = $(sql_quote "$dir")"
+  for table in session_v2 session; do
+    row=$(opencode_sql "$db" "select time_updated || ' ' || id from $table where $where order by time_updated desc limit 1" || true)
+    [[ $row =~ ^([0-9]+)\ ([A-Za-z0-9_-]+)$ ]] || continue
+    if ((BASH_REMATCH[1] > best_time)); then
+      best_time=${BASH_REMATCH[1]}
+      best="$table:${BASH_REMATCH[2]}"
+    fi
+  done
+  echo "$best"
+}
+
+# pi keeps one JSONL file per session in a folder named after the directory.
+pi_sessions() {
+  if [[ -n ${AGENT_RELAY_PI_SESSIONS:-} ]]; then echo "$AGENT_RELAY_PI_SESSIONS"; return; fi
+  if [[ -n ${PI_CODING_AGENT_SESSION_DIR:-} ]]; then echo "$PI_CODING_AGENT_SESSION_DIR"; return; fi
+  local agent_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent} d=""
+  d=$(jq -r '.sessionDir // empty | strings' "$agent_dir/settings.json" 2>/dev/null || true)
+  [[ $d == "~/"* ]] && d="$HOME/${d#"~/"}"
+  if [[ $d == /* ]]; then echo "$d"; else echo "$agent_dir/sessions"; fi
+}
+
+# The agent's most recent session, if Relay can read that agent's sessions:
+# a file path, or TABLE:ID for opencode. Given a directory, only sessions
+# started in that directory count: with several sessions open at once, the
+# newest one overall may be another project's.
+latest_transcript() {
+  local id=$1 dir=${2:-} root depth=2 check_cwd=false
+  case "$id" in
+  claude)
+    root="$(claude_home)/projects"
+    if [[ -n $dir ]]; then
+      # Claude Code names a project's folder after its path, with every
+      # character other than a letter or digit turned into "-".
+      root="$root/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$dir")"
+      depth=1
+    fi
+    ;;
+  opencode)
+    opencode_session "$dir"
+    return 0
+    ;;
+  pi)
+    root=$(pi_sessions)
+    if [[ -n $dir ]]; then
+      # pi drops the leading "/" and turns "/", "\" and ":" into "-". Two
+      # paths can map to one folder, so each file's own cwd is checked too.
+      local name=${dir#/}
+      name=${name//[\/\\:]/-}
+      root="$root/--$name--"
+      depth=1
+      check_cwd=true
+    fi
+    ;;
+  mock-*)
+    root="$MOCK_ROOT/sessions/$id"
+    [[ -n $dir ]] && check_cwd=true
+    ;;
+  *) return 0 ;;
+  esac
+  [[ -d $root ]] || return 0
+  local file
+  while IFS= read -r file; do
+    [[ -n $file ]] || continue
+    if $check_cwd && [[ $(transcript_cwd "$id" "$file") != "$dir" ]]; then continue; fi
+    echo "$file"
+    return 0
+  done < <(find "$root" -maxdepth "$depth" -name '*.jsonl' -type f -printf '%T@ %p\n' 2>/dev/null \
+    | sort -rn | head -n 50 | cut -d' ' -f2-)
+  return 0
+}
+
+# The directory a session was started in.
+transcript_cwd() {
+  local id=$1 ref=$2
+  case "$id" in
+  opencode)
+    local table=${ref%%:*} sid=${ref#*:}
+    opencode_sql "$(opencode_db)" "select directory from $table where id = $(sql_quote "$sid")" | head -n1 || true
+    ;;
+  pi)
+    head -n1 "$ref" | jq -rR 'fromjson? | select(.type == "session") | .cwd // empty | strings' 2>/dev/null || true
+    ;;
+  *)
+    tail -n 200 "$ref" | jq -rR 'fromjson? | .cwd? | strings' 2>/dev/null | tail -n1 || true
+    ;;
+  esac
+}
+
+# Secrets that commonly end up in a session: API keys, tokens, bearer headers.
+redact() {
+  sed -E \
+    -e 's/sk-[A-Za-z0-9_-]{16,}/[redacted-key]/g' \
+    -e 's/(gh[pousr]_|github_pat_)[A-Za-z0-9_]{20,}/[redacted-token]/g' \
+    -e 's/AKIA[0-9A-Z]{16}/[redacted-aws-key]/g' \
+    -e 's/xox[abposr]-[A-Za-z0-9-]{10,}/[redacted-slack-token]/g' \
+    -e 's/([Bb]earer )[A-Za-z0-9._~+\/=-]{16,}/\1[redacted]/g' \
+    -e 's/((password|passwd|secret|token|api[_-]?key)["'"'"' ]*[:=] *["'"'"']?)[^"'"'"' ]{6,}/\1[redacted]/Ig'
+}
+
+# A session as one JSON object per line, oldest first: {"role", "text"} for
+# each user or assistant message and {"file"} for each file the agent edited.
+# Every agent's format is read into this shape, so the handoff is built the
+# same way whichever agent wrote the session. Unreadable lines are skipped.
+transcript_events() {
+  local id=$1 ref=$2
+  case "$id" in
+  claude | mock-*)
+    tail -n 4000 "$ref" | jq -cR '
+      fromjson?
+      | select(.type == "user" or .type == "assistant")
+      | select(.isMeta != true and .isCompactSummary != true)
+      | .type as $role
+      | (.message.content // "") as $c
+      | if ($c | type) == "string" then {role: $role, text: $c}
+        else
+          {role: $role, text: ([$c[]? | select(.type == "text") | .text | strings] | join("\n"))},
+          ($c[]? | select(.type == "tool_use" and ((.name // "") | test("^(Edit|Write|MultiEdit|NotebookEdit)$")))
+            | {file: (.input.file_path // .input.notebook_path)})
+        end' 2>/dev/null || true
+    ;;
+  pi)
+    # Entries form a tree (pi can branch a session), so follow the current
+    # branch from the newest entry back to the root. Old sessions without ids
+    # are a plain list.
+    tail -n 4000 "$ref" | jq -cR 'fromjson? | objects' 2>/dev/null | jq -cs '
+      map(select(.id != null and .type != "session")) as $tree
+      | (if ($tree | length) == 0 then map(select(.type == "message"))
+         else
+           (reduce $tree[] as $e ({}; .[$e.id | tostring] = $e)) as $by
+           | [limit(10000; $tree[-1] | recurse(if .parentId != null then $by[.parentId | tostring] else empty end))
+              | select(. != null)] | reverse
+         end)
+      | .[] | select(.type == "message") | .message
+      | select(.role == "user" or .role == "assistant")
+      | .role as $role
+      | (.content // "") as $c
+      | if ($c | type) == "string" then {role: $role, text: $c}
+        else
+          {role: $role, text: ([$c[]? | select(.type == "text") | .text | strings] | join("\n"))},
+          (if $role == "assistant" then
+            $c[]? | select(.type == "toolCall" and (.name == "edit" or .name == "write")) | {file: .arguments.path?}
+           else empty end)
+        end' 2>/dev/null || true
+    ;;
+  opencode)
+    local table=${ref%%:*} sid db query
+    sid=$(sql_quote "${ref#*:}")
+    db=$(opencode_db)
+    # One row per message part, newest 600 messages, in order. opencode 2
+    # keeps an assistant message's parts either inline in its content or as
+    # session_part rows; opencode 1 keeps the role inside the message data.
+    case "$table" in
+    session_v2)
+      query="select m.id as mid, m.type as role, m.data as data, p.data as part
+        from session_message m left join session_part p on p.message_id = m.id
+        where m.session_id = $sid and m.type in ('user', 'assistant')
+          and m.seq > (select coalesce(max(seq), 0) - 600 from session_message where session_id = $sid)
+        order by m.seq, p.ordinal"
+      ;;
+    session)
+      query="select m.id as mid, json_extract(m.data, '\$.role') as role, m.data as data, p.data as part
+        from message m left join part p on p.message_id = m.id
+        where m.id in (select id from message where session_id = $sid order by time_created desc, id desc limit 600)
+        order by m.time_created, m.id, p.id"
+      ;;
+    *) return 0 ;;
+    esac
+    opencode_sql -json "$db" "$query" | jq -c --arg table "$table" '
+      reduce .[] as $r ([];
+        if (.[-1].mid // null) == $r.mid then .[-1].parts += [$r.part]
+        else . + [{mid: $r.mid, role: $r.role, data: $r.data, parts: [$r.part]}] end)
+      | .[]
+      | (.data | fromjson? // {}) as $d
+      | [.parts[] | strings | fromjson? | objects] as $parts
+      | .role as $role
+      | select($role == "user" or $role == "assistant")
+      | (if $table == "session_v2" then
+           if $role == "user" then [{type: "text", text: $d.text}]
+           elif ($parts | length) > 0 then $parts
+           else [$d.content[]? | objects] end
+         else $parts end) as $items
+      | {role: $role,
+         text: ([$items[] | select(.type == "text" and .synthetic != true and .ignored != true) | .text | strings]
+                | join("\n"))},
+        ($items[] | select(.type == "tool" and ((.name // .tool) == "edit" or (.name // .tool) == "write"))
+          | {file: (.state.input.path? // .state.input.filePath?)})' 2>/dev/null || true
+    ;;
+  esac
+}
+
+# The last messages of the session as Markdown, oldest first.
+transcript_messages() {
+  local id=$1 ref=$2 name=$3
+  transcript_events "$id" "$ref" | jq -r --arg name "$name" --argjson max "$MAX_MESSAGE_CHARS" '
+    select(.role == "user" or .role == "assistant")
+    | .role as $role
+    | .text | strings
+    | gsub("^\\s+|\\s+$"; "")
+    | select(length > 0 and (startswith("<") | not))
+    | (if length > $max then .[0:$max] + " …" else . end)
+    | "**\(if $role == "user" then "User" else $name end):** \(.)"
+    | tojson' 2>/dev/null \
+    | tail -n "$MAX_MESSAGES" | jq -r '. + "\n"' | redact || true
+}
+
+# The files the agent edited, each once.
+transcript_files() {
+  transcript_events "$1" "$2" | jq -r '.file? | strings' 2>/dev/null \
+    | awk 'length > 0 && length < 400 && !seen[$0]++' | tail -n 30 || true
+}
+
+# ---------- Handoff ----------
+
+last_handoff_json() {
+  local log="$STATE/$($mock && echo mock/)handoffs.jsonl"
+  [[ -f $log ]] && tail -n1 "$log" | jq -c '.' 2>/dev/null || echo null
+}
+
+exclude_from_git() {
+  local dir=$1 exclude
+  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  exclude=$(git -C "$dir" rev-parse --git-path info/exclude 2>/dev/null) || return 0
+  [[ $exclude == /* ]] || exclude="$dir/$exclude"
+  mkdir -p "$(dirname "$exclude")"
+  grep -qxF '.relay/' "$exclude" 2>/dev/null || echo '.relay/' >>"$exclude"
+}
+
+repo_state() {
+  local dir=$1
+  if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "Not a git repository."
+    return
+  fi
+  echo "Branch: \`$(git -C "$dir" branch --show-current 2>/dev/null || echo detached)\`"
+  echo
+  echo "Last commit: $(git -C "$dir" log -1 --format='%h %s' 2>/dev/null | head -c 200 || echo none)"
+  echo
+  echo '```'
+  git -C "$dir" status --short 2>/dev/null | grep -v '^?? \.relay/$' | head -n "$MAX_STATUS_LINES" || true
+  echo '```'
+  local stat
+  stat=$(git -C "$dir" diff --stat HEAD 2>/dev/null | tail -n 25 || true)
+  if [[ -n $stat ]]; then
+    echo
+    echo "Uncommitted changes:"
+    echo
+    echo '```'
+    echo "$stat"
+    echo '```'
+  fi
+}
+
+# ---------- Where the next agent opens ----------
+#
+# --via picks the first place to try, and each falls back to the ones after it:
+# T3 Code, then the agent's desktop app, then the agent's CLI in a terminal.
+# Every launcher returns 1 before starting anything when it can't be used, so
+# a fallback never opens the same task twice.
+
+# T3 Code's provider driver for an agent; most use the agent's own id.
+t3_driver() {
+  case "$1" in
+  claude) echo claudeAgent ;;
+  cursor-agent) echo cursor ;;
+  *) echo "$1" ;;
+  esac
+}
+
+# Starts a thread for the agent in T3 Code. T3 has to be running and know the
+# directory as a project, and it needs a model to go with the provider, so this
+# reuses the provider and model of the newest thread in that project that ran
+# on the same agent.
+launch_t3() {
+  local to=$1 dir=$2 prompt=$3 title=$4 driver threads instances pick
+  command -v t3 >/dev/null 2>&1 || return 1
+  driver=$(t3_driver "$to")
+  threads=$(cd "$dir" && timeout 15 t3 thread list --json 2>/dev/null) || return 1
+  # Provider instances for this driver, and the ones switched off. Without a
+  # settings file only the default instance, named after the driver, counts.
+  instances=$(jq -c --arg d "$driver" '
+    [.providerInstances // {} | to_entries[] | select(.value.driver == $d)] as $all
+    | {on: [$all[] | select(.value.enabled != false) | .key],
+       off: [$all[] | select(.value.enabled == false) | .key]}' "$T3_SETTINGS" 2>/dev/null) ||
+    instances='{"on":[],"off":[]}'
+  pick=$(jq -r --arg d "$driver" --argjson inst "$instances" '
+    [.[]? | select(type == "object")
+      | select((.providerInstanceId | type) == "string" and (.model | type) == "string" and .model != "")
+      | select(.providerInstanceId as $p
+          | ($inst.on | index($p)) != null or ($p == $d and ($inst.off | index($p)) == null))]
+    | sort_by(.updatedAt // "") | last
+    | if . == null then empty else "\(.providerInstanceId)\t\(.model)" end' <<<"$threads" 2>/dev/null) || return 1
+  [[ -n $pick ]] || return 1
+  (cd "$dir" && timeout 60 t3 thread start . "$prompt" \
+    --provider "${pick%%$'\t'*}" --model "${pick#*$'\t'}" --title "$title" >/dev/null 2>&1) || return 1
+  (cd "$dir" && setsid t3 app "$dir" >/dev/null 2>&1 &)
+  return 0
+}
+
+# Opens a new session in the agent's desktop app, with the prompt filled in
+# and the directory attached. Only Claude's app takes both on Linux so far.
+launch_desktop() {
+  local to=$1 dir=$2 prompt=$3 url
+  case "$to" in
+  claude)
+    url="claude://code/new?q=$(jq -rn --arg s "$prompt" '$s | @uri')&folder=$(jq -rn --arg s "$dir" '$s | @uri')"
+    if command -v claude-desktop >/dev/null 2>&1; then
+      setsid claude-desktop "$url" >/dev/null 2>&1 &
+    elif [[ -n $(xdg-mime query default x-scheme-handler/claude 2>/dev/null) ]]; then
+      setsid xdg-open "$url" >/dev/null 2>&1 &
+    else
+      return 1
+    fi
+    return 0 ;;
+  esac
+  return 1
+}
+
+launch_terminal() {
+  local to=$1 dir=$2 prompt=$3
+  command -v omarchy-agent >/dev/null 2>&1 || return 1
+  (cd "$dir" && setsid omarchy-agent --agent "$to" --prompt "$prompt" >/dev/null 2>&1 &)
+  return 0
+}
+
+# Tries each place from --via on and prints the one that opened the agent.
+launch_agent() {
+  local to=$1 dir=$2 prompt=$3 title=$4 tried=false
+  [[ $via == t3 ]] && tried=true
+  if $tried && launch_t3 "$to" "$dir" "$prompt" "$title"; then echo t3; return 0; fi
+  [[ $via == desktop ]] && tried=true
+  if $tried && launch_desktop "$to" "$dir" "$prompt"; then echo desktop; return 0; fi
+  if launch_terminal "$to" "$dir" "$prompt"; then echo terminal; return 0; fi
+  return 1
+}
+
+cmd_handoff() {
+  local from="" to="" dir="" note="" launch=true
+  while (($#)); do
+    case "$1" in
+    --from) from=${2:-}; shift 2 ;;
+    --to) to=${2:-}; shift 2 ;;
+    --dir) dir=${2:-}; shift 2 ;;
+    --note) note=${2:-}; shift 2 ;;
+    --no-launch) launch=false; shift ;;
+    *) die "unknown handoff option: $1" ;;
+    esac
+  done
+
+  [[ -n $from ]] || from=$(current_agent)
+  [[ -n $from ]] || die "no current agent; pass --from"
+  valid_id "$from" || die "invalid agent id: $from"
+
+  local agents
+  agents=$(agents_json)
+  [[ -n $to ]] || to=$(pick_from_json "$agents" "$from")
+  [[ -n $to ]] || die "no other installed agent with room left; pass --to"
+  valid_id "$to" || die "invalid agent id: $to"
+  [[ $to != "$from" ]] || die "cannot hand off to the same agent"
+  installed "$to" || die "$to is not installed"
+
+  local transcript=""
+  if [[ -n $dir ]]; then
+    [[ -d $dir ]] || die "directory not found: $dir"
+    dir=$(cd "$dir" && pwd -P)
+    transcript=$(latest_transcript "$from" "$dir")
+  else
+    transcript=$(latest_transcript "$from")
+    [[ -n $transcript ]] && dir=$(transcript_cwd "$from" "$transcript")
+    [[ -n $dir ]] || die "could not tell which directory $from was working in; pass --dir"
+    [[ -d $dir ]] || die "directory not found: $dir"
+    dir=$(cd "$dir" && pwd -P)
+  fi
+
+  local from_info from_name to_name
+  from_info=$(jq -c --arg id "$from" '(.[] | select(.id == $id)) // {}' <<<"$agents")
+  from_name=$(jq -r --arg id "$from" '.name // $id' <<<"$from_info")
+  to_name=$(jq -r --arg id "$to" '(.[] | select(.id == $id) | .name) // $id' <<<"$agents")
+
+  local stamp relay_dir file
+  stamp=$(date +%Y%m%d-%H%M%S)
+  relay_dir="$dir/.relay"
+  mkdir -p "$relay_dir"
+  chmod 700 "$relay_dir"
+  exclude_from_git "$dir"
+  file="$relay_dir/handoff-$stamp.md"
+
+  {
+    echo "# Handoff: $from_name → $to_name"
+    echo
+    echo "Written by Agent Relay on $(date '+%Y-%m-%d %H:%M'). $from_name was working in this"
+    echo "directory and handed the task over$(jq -r '
+      if .hasLimits then " at \(.percent)% of its \(.window) limit" +
+        (if .resetsAt != "" then " (resets \(.resetsAt))" else "" end) else "" end' <<<"$from_info")."
+    echo
+    if [[ -n $note ]]; then
+      echo "## Note from the user"
+      echo
+      printf '%s\n' "${note:0:2000}" | redact
+      echo
+    fi
+    echo "## The conversation so far"
+    echo
+    if [[ -n $transcript ]]; then
+      local msgs
+      msgs=$(transcript_messages "$from" "$transcript" "$from_name")
+      if [[ -n $msgs ]]; then
+        printf '%s\n\n' "$msgs"
+      else
+        echo "_The session had no readable messages._"
+        echo
+      fi
+    else
+      if reads_sessions "$from"; then
+        echo "_No $from_name session was found for this directory; rely on the repository state below._"
+      else
+        echo "_Agent Relay cannot read $from_name's sessions yet; rely on the repository state below._"
+      fi
+      echo
+    fi
+    if [[ -n $transcript ]]; then
+      local files
+      files=$(transcript_files "$from" "$transcript")
+      if [[ -n $files ]]; then
+        echo "## Files $from_name edited"
+        echo
+        sed 's/^/- `/; s/$/`/' <<<"$files"
+        echo
+      fi
+    fi
+    echo "## Repository state"
+    echo
+    repo_state "$dir"
+    echo
+    echo "## Your task"
+    echo
+    echo "Continue the work above from where $from_name stopped. It may have stopped in the"
+    echo "middle of an edit, so check the current state of the files before you change"
+    echo "anything, and don't redo steps that are already done. When you finish, say what"
+    echo "you completed and what is left."
+  } >"$file"
+  chmod 600 "$file"
+  ln -sfn "$(basename "$file")" "$relay_dir/handoff.md"
+
+  local prompt="Read .relay/handoff.md in this directory and continue the task it describes. Agent Relay wrote it because $from_name, the agent that started this task, is near its usage limit."
+
+  local opened=none
+  if $launch; then
+    if $mock; then
+      # The fake agents only run in a terminal, whatever --via says.
+      local cmd
+      printf -v cmd '%q ' "$SELF" --mock mock agent "$to" "$dir" "$prompt"
+      if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+        setsid omarchy-launch-floating-terminal-with-presentation "${cmd% }" >/dev/null 2>&1 &
+      else
+        bash -c "${cmd% }"
+      fi
+      opened=terminal
+    else
+      opened=$(launch_agent "$to" "$dir" "$prompt" "Relay: $from_name → $to_name") || opened=none
+    fi
+  fi
+
+  local log="$STATE/$($mock && echo mock/)handoffs.jsonl"
+  mkdir -p "$(dirname "$log")"
+  jq -nc --arg at "$(now_iso)" --arg from "$from" --arg to "$to" --arg dir "$dir" --arg file "$file" --arg via "$opened" \
+    '{at: $at, from: $from, to: $to, dir: $dir, file: $file, via: $via}' >>"$log"
+
+  echo "$file"
+  if ! $launch; then
+    echo "launch skipped: $to in $dir" >&2
+  elif [[ $opened == none ]]; then
+    die "the handoff is in $file, but nothing could open $to; start it there yourself"
+  else
+    echo "opened: $opened" >&2
+  fi
+}
+
+# What a handoff would take from an agent's latest session, without writing
+# anything.
+cmd_transcript() {
+  local from="" dir=""
+  while (($#)); do
+    case "$1" in
+    --from) from=${2:-}; shift 2 ;;
+    --dir) dir=${2:-}; shift 2 ;;
+    *) die "unknown transcript option: $1" ;;
+    esac
+  done
+  [[ -n $from ]] || from=$(current_agent)
+  [[ -n $from ]] || die "no current agent; pass --from"
+  valid_id "$from" || die "invalid agent id: $from"
+  reads_sessions "$from" || die "Agent Relay cannot read $from's sessions yet"
+  if [[ -n $dir ]]; then
+    [[ -d $dir ]] || die "directory not found: $dir"
+    dir=$(cd "$dir" && pwd -P)
+  fi
+  local ref
+  ref=$(latest_transcript "$from" "$dir")
+  [[ -n $ref ]] || die "no $from session found${dir:+ for $dir}"
+  echo "Session: $ref"
+  echo "Directory: $(transcript_cwd "$from" "$ref")"
+  echo
+  transcript_messages "$from" "$ref" "$from"
+  local files
+  files=$(transcript_files "$from" "$ref")
+  if [[ -n $files ]]; then
+    echo "Edited:"
+    sed 's/^/  /' <<<"$files"
+  fi
+}
+
+cmd_log() {
+  local n=${1:-10} log="$STATE/$($mock && echo mock/)handoffs.jsonl"
+  [[ $n =~ ^[0-9]+$ ]] || die "log count must be a number"
+  [[ -f $log ]] || { echo "No handoffs yet."; return; }
+  tail -n "$n" "$log" | jq -r '"\(.at)  \(.from) → \(.to)  \(.dir)"'
+}
+
+# ---------- Mock mode ----------
+
+mock_record() {
+  local id=$1 name=$2 pct=$3
+  jq -n --arg id "$id" --arg name "$name" --argjson p "$pct" \
+    --arg session "$(date -u -d '+3 hours' +%Y-%m-%dT%H:%M:%S+00:00)" \
+    --arg weekly "$(date -u -d '+5 days' +%Y-%m-%dT%H:%M:%S+00:00)" \
+    '{schemaVersion: 1, id: $id, name: $name, mock: true, ready: true, limitsStale: false,
+      limits: [
+        {label: "Session (5-hour)", percent: ($p / 100), resetsAt: $session},
+        {label: "Weekly (7-day)", percent: ($p / 400), resetsAt: $weekly}
+      ]}' >"$MOCK_ROOT/usage/$id.json.tmp"
+  mv "$MOCK_ROOT/usage/$id.json.tmp" "$MOCK_ROOT/usage/$id.json"
+}
+
+mock_line() {
+  # One line of a Claude Code style transcript.
+  jq -nc --arg type "$1" --arg cwd "$2" --argjson content "$3" \
+    '{type: $type, cwd: $cwd, timestamp: (now | todate), message: {role: $type, content: $content}}'
+}
+
+mock_setup() {
+  mkdir -p "$MOCK_ROOT/usage" "$MOCK_ROOT/sessions/mock-alpha" "$MOCK_ROOT/sessions/mock-beta"
+  mock_record mock-alpha "Mock Alpha" 40
+  mock_record mock-beta "Mock Beta" 10
+  echo mock-alpha >"$MOCK_ROOT/current"
+
+  local repo="$MOCK_ROOT/repo"
+  rm -rf "$repo"
+  mkdir -p "$repo"
+  git -C "$repo" init -q -b main
+  printf 'from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.get("/")\ndef index():\n    return "hello"\n' >"$repo/app.py"
+  printf '# Mock project\n\nA tiny app used to try Agent Relay.\n' >"$repo/README.md"
+  git -C "$repo" add -A
+  git -C "$repo" -c user.name="Agent Relay" -c user.email="relay@localhost" commit -qm "Initial commit"
+  printf '\n\n@app.get("/health")\ndef health():\n    return {"status": "ok"}\n' >>"$repo/app.py"
+
+  local s="$MOCK_ROOT/sessions/mock-alpha/session.jsonl"
+  {
+    mock_line user "$repo" '"Add a /health endpoint to app.py and a test for it."'
+    mock_line assistant "$repo" '[{"type":"text","text":"I will add the route first, then write tests/test_health.py."}]'
+    mock_line assistant "$repo" "$(jq -nc --arg f "$repo/app.py" '[{"type":"tool_use","name":"Edit","input":{"file_path":$f}}]')"
+    mock_line user "$repo" '[{"type":"tool_result","content":"ok"}]'
+    mock_line assistant "$repo" '[{"type":"text","text":"The /health route is in app.py. Next: create tests/test_health.py that calls it with Flask'"'"'s test client and checks the JSON body."}]'
+    mock_line user "$repo" '"Also keep my key sk-mock1234567890abcdefghij out of any file."'
+  } >"$s"
+  rm -f "$MOCK_ROOT/handoffs.jsonl"
+  echo "Mock ready: mock-alpha at 40%, mock-beta at 10%, project in $repo"
+}
+
+mock_agent() {
+  # The fake agent a mock handoff opens: it reads the handoff and "continues"
+  # without calling any model.
+  local id=$1 dir=$2 prompt=$3
+  valid_id "$id" || die "invalid agent id"
+  echo "────────────────────────────────────────────"
+  echo " $id (fake agent: no model, no tokens)"
+  echo "────────────────────────────────────────────"
+  echo "Directory: $dir"
+  echo "Prompt:    $prompt"
+  echo
+  if [[ -f $dir/.relay/handoff.md ]]; then
+    echo "Reading .relay/handoff.md:"
+    echo
+    sed 's/^/  │ /' "$dir/.relay/handoff.md"
+  else
+    echo "No handoff file found."
+  fi
+  echo
+  printf 'Continued by %s at %s\n' "$id" "$(now_iso)" >"$dir/.relay/continued-by-$id.txt"
+  echo "$id" >"$MOCK_ROOT/current"
+  mkdir -p "$MOCK_ROOT/sessions/$id"
+  mock_line user "$dir" "$(jq -n --arg p "$prompt" '$p')" >>"$MOCK_ROOT/sessions/$id/session.jsonl"
+  mock_line assistant "$dir" '[{"type":"text","text":"Picked up the handoff and continued the task."}]' \
+    >>"$MOCK_ROOT/sessions/$id/session.jsonl"
+  echo "✓ $id picked up the task and is now the current agent."
+  if [[ -t 0 && -z ${AGENT_RELAY_NO_WAIT:-} ]]; then
+    read -r -p "Press Enter to close… " _ || true
+  fi
+}
+
+cmd_mock() {
+  mock=true
+  local sub=${1:-}
+  shift || true
+  case "$sub" in
+  setup) mock_setup ;;
+  reset) mock_setup ;;
+  set)
+    local id=${1:-} pct=${2:-}
+    [[ $id == mock-alpha || $id == mock-beta ]] || die "mock agents are mock-alpha and mock-beta"
+    [[ $pct =~ ^[0-9]{1,3}$ ]] && ((pct <= 100)) || die "percent must be 0-100"
+    [[ -d $MOCK_ROOT/usage ]] || mock_setup >/dev/null
+    local name="Mock Alpha"
+    [[ $id == mock-beta ]] && name="Mock Beta"
+    mock_record "$id" "$name" "$pct"
+    echo "$id at $pct%"
+    ;;
+  agent) mock_agent "$@" ;;
+  clean) rm -rf "$MOCK_ROOT"; echo "Mock state removed." ;;
+  *) die "mock commands: setup, set, reset, clean" ;;
+  esac
+}
+
+# ---------- Main ----------
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+while (($#)); do
+  case "$1" in
+  --mock) mock=true; shift ;;
+  --threshold)
+    [[ ${2:-} =~ ^[0-9]{1,3}$ ]] && ((${2} >= 1 && ${2} <= 100)) || die "threshold must be 1-100"
+    threshold=$2; shift 2 ;;
+  --order)
+    order=${2:-}; shift 2 ;;
+  --via)
+    [[ ${2:-} =~ ^(t3|desktop|terminal)$ ]] || die "--via must be t3, desktop or terminal"
+    via=$2; shift 2 ;;
+  -h | --help | help) usage; exit 0 ;;
+  --version) echo "$VERSION"; exit 0 ;;
+  *) break ;;
+  esac
+done
+
+case "${1:-status}" in
+status) shift || true; cmd_status "$@" ;;
+pick) shift; cmd_pick "$@" ;;
+handoff) shift; cmd_handoff "$@" ;;
+log) shift; cmd_log "$@" ;;
+transcript) shift; cmd_transcript "$@" ;;
+mock) shift; cmd_mock "$@" ;;
+*) usage >&2; exit 2 ;;
+esac

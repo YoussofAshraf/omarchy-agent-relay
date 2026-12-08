@@ -1,0 +1,293 @@
+#!/bin/bash
+# Run: bash tests/cli.test.sh
+# Exercises bin/agent-relay with the two fake agents only: no model is called,
+# no real agent is launched, and nothing outside a temporary directory changes.
+
+set -uo pipefail
+
+CLI="$(cd "$(dirname "$0")/.." && pwd)/bin/agent-relay"
+export AGENT_RELAY_STATE=$(mktemp -d)
+export AGENT_RELAY_NO_WAIT=1
+trap 'rm -rf "$AGENT_RELAY_STATE"' EXIT
+REPO="$AGENT_RELAY_STATE/mock/repo"
+# The opencode and pi readers only ever see fixtures built below.
+FIX="$AGENT_RELAY_STATE/fixtures"
+export AGENT_RELAY_OPENCODE_DB="$FIX/opencode.db"
+export AGENT_RELAY_PI_SESSIONS="$FIX/pi"
+
+failed=0 total=0
+check() {
+  total=$((total + 1))
+  if eval "$2" >/dev/null 2>&1; then echo "ok   $1"; else echo "FAIL $1"; failed=$((failed + 1)); fi
+}
+
+relay() { "$CLI" --mock "$@"; }
+
+"$CLI" mock setup >/dev/null
+check "setup makes two fake agents" '[[ $(relay status --json | jq -r "[.agents[].id] | join(\",\")") == mock-alpha,mock-beta ]]'
+check "alpha starts as current" '[[ $(relay status --json | jq -r .current) == mock-alpha ]]'
+check "no alert at 40%" '[[ $(relay status --json | jq -r .alert) == false ]]'
+check "beta is the suggested next agent" '[[ $(relay pick) == mock-beta ]]'
+
+"$CLI" mock set mock-alpha 95 >/dev/null
+check "alert at 95%" '[[ $(relay status --json | jq -r .alert) == true ]]'
+check "percent is the highest limit" '[[ $(relay status --json | jq -r ".agents[0].percent") == 95 ]]'
+check "threshold option moves the line" '[[ $("$CLI" --mock --threshold 96 status --json | jq -r .alert) == false ]]'
+
+out=$(relay handoff --no-launch 2>/dev/null)
+check "handoff prints the file it wrote" '[[ -f $out && $out == $REPO/.relay/handoff-*.md ]]'
+check "handoff.md points at it" '[[ $(readlink "$REPO/.relay/handoff.md") == $(basename "$out") ]]'
+check "directory comes from the transcript" 'grep -q "Mock Alpha → Mock Beta" "$REPO/.relay/handoff.md"'
+check "includes the user request" 'grep -q "Add a /health endpoint" "$REPO/.relay/handoff.md"'
+check "includes the agent next step" 'grep -q "Next: create tests/test_health.py" "$REPO/.relay/handoff.md"'
+check "lists edited files" 'grep -q "app.py\`" "$REPO/.relay/handoff.md"'
+check "includes git state" 'grep -q " M app.py" "$REPO/.relay/handoff.md"'
+check "redacts secrets" '! grep -q "sk-mock1234567890" "$REPO/.relay/handoff.md" && grep -q "\[redacted-key\]" "$REPO/.relay/handoff.md"'
+check "handoff file is private" '[[ $(stat -c %a "$out") == 600 ]]'
+check ".relay is git-ignored" '[[ -z $(git -C "$REPO" status --short .relay) ]]'
+check "handoff is logged" '[[ $(relay status --json | jq -r .lastHandoff.to) == mock-beta ]]'
+
+relay mock agent mock-beta "$REPO" "Read .relay/handoff.md" >/dev/null
+check "fake agent leaves a trace" '[[ -f $REPO/.relay/continued-by-mock-beta.txt ]]'
+check "fake agent becomes current" '[[ $(relay status --json | jq -r .current) == mock-beta ]]'
+check "beta has no alert" '[[ $(relay status --json | jq -r .alert) == false ]]'
+
+"$CLI" mock set mock-beta 97 >/dev/null
+check "nobody left to take over" '[[ -z $(relay pick) ]]'
+check "handoff refuses with nobody left" '! relay handoff --no-launch'
+check "explicit --to an over agent still works" 'relay handoff --no-launch --to mock-alpha'
+check "cannot hand off to itself" '! relay handoff --no-launch --to mock-beta'
+check "rejects an unsafe agent id" '! relay handoff --no-launch --to "../x"'
+check "rejects an uninstalled agent" '! relay handoff --no-launch --to codex'
+check "rejects a bad threshold" '! "$CLI" --threshold 0 status'
+check "rejects a bad mock percent" '! "$CLI" mock set mock-alpha 300'
+check "--dir overrides the transcript" 'd=$(mktemp -d) && relay handoff --no-launch --to mock-alpha --dir "$d" && [[ -f $d/.relay/handoff.md ]] && rm -rf "$d"'
+check "another project's session is not used" 'd=$(mktemp -d) && relay handoff --no-launch --from mock-alpha --to mock-beta --dir "$d" && ! grep -q "health endpoint" "$d/.relay/handoff.md" && grep -q "No Mock Alpha session" "$d/.relay/handoff.md" && rm -rf "$d"'
+check "a non-git directory still works" 'd=$(mktemp -d) && relay handoff --no-launch --to mock-alpha --dir "$d" && grep -q "Not a git repository" "$d/.relay/handoff.md" && rm -rf "$d"'
+
+# ---------- Claude Code: compaction summaries are not messages ----------
+
+jq -nc --arg cwd "$REPO" '{type: "user", isCompactSummary: true, cwd: $cwd,
+  message: {role: "user", content: "This session is being continued. SUMMARY-MARK"}}' \
+  >>"$AGENT_RELAY_STATE/mock/sessions/mock-alpha/session.jsonl"
+check "a compaction summary is skipped" 'out=$(relay transcript --from mock-alpha) && grep -q "Add a /health endpoint" <<<"$out" && ! grep -q SUMMARY-MARK <<<"$out"'
+
+# ---------- opencode (SQLite) ----------
+
+mkdir -p "$FIX/proj" "$FIX/other" "$FIX/it's here" "$FIX/pi"
+PROJ=$(cd "$FIX/proj" && pwd -P)
+OTHER=$(cd "$FIX/other" && pwd -P)
+QUOTED=$(cd "$FIX/it's here" && pwd -P)
+q() { printf "'%s'" "${1//\'/\'\'}"; }
+msg() { jq -nc "$@"; }
+
+# opencode 2 layout: sessions in session_v2, assistant parts either inline in
+# the message content or in session_part.
+sqlite3 "$AGENT_RELAY_OPENCODE_DB" <<SQL
+create table session_v2 (id text primary key, parent_id text, directory text not null,
+  time_updated integer not null, time_archived integer);
+create table session_message (id text primary key, session_id text not null, type text not null,
+  seq integer not null, data text not null);
+create table session_part (message_id text not null, session_id text not null, ordinal integer not null,
+  type text not null, data text not null);
+insert into session_v2 values ('ses_main', null, $(q "$PROJ"), 2000, null);
+insert into session_v2 values ('ses_child', 'ses_main', $(q "$PROJ"), 9000, null);
+insert into session_v2 values ('ses_archived', null, $(q "$PROJ"), 9500, 9600);
+insert into session_v2 values ('ses_other', null, $(q "$OTHER"), 3000, null);
+insert into session_v2 values ('ses_quote', null, $(q "$QUOTED"), 1000, null);
+insert into session_message values ('m1', 'ses_main', 'user', 1, $(q "$(msg '{text: "Port the CLI to Go and keep the flags the same."}')"));
+insert into session_message values ('m2', 'ses_main', 'assistant', 2, $(q "$(msg --arg f "$PROJ/main.go" '{content: [
+  {type: "reasoning", text: "PRIVATE-REASONING"},
+  {type: "text", text: "Starting with main.go."},
+  {type: "tool", name: "write", state: {input: {path: $f}}},
+  {type: "tool", name: "read", state: {input: {path: "/etc/READ-ONLY-FILE"}}}]}')"));
+insert into session_message values ('m3', 'ses_main', 'synthetic', 3, $(q "$(msg '{text: "SYNTHETIC-MARK"}')"));
+insert into session_message values ('m4', 'ses_main', 'assistant', 4, $(q "$(msg '{content: []}')"));
+insert into session_part values ('m4', 'ses_main', 0, 'text', $(q "$(msg '{type: "text", text: "Flags are parsed. Next: port the config loader. token=supersecretvalue"}')"));
+insert into session_part values ('m4', 'ses_main', 1, 'tool', $(q "$(msg --arg f "$PROJ/flags.go" '{type: "tool", name: "edit", state: {input: {path: $f}}}')"));
+insert into session_message values ('c1', 'ses_child', 'user', 1, $(q "$(msg '{text: "SUBAGENT-MARK"}')"));
+insert into session_message values ('a1', 'ses_archived', 'user', 1, $(q "$(msg '{text: "ARCHIVED-MARK"}')"));
+insert into session_message values ('o1', 'ses_other', 'user', 1, $(q "$(msg '{text: "OTHER-PROJECT-MARK"}')"));
+insert into session_message values ('q1', 'ses_quote', 'user', 1, $(q "$(msg '{text: "QUOTE-DIR-MARK"}')"));
+SQL
+sum_before=$(sha256sum "$AGENT_RELAY_OPENCODE_DB")
+
+oc() { "$CLI" transcript --from opencode "$@"; }
+check "opencode: reads the session for the directory" 'out=$(oc --dir "$PROJ") && grep -q "^\*\*User:\*\* Port the CLI to Go" <<<"$out"'
+check "opencode: inline and part-table text, in order" 'out=$(oc --dir "$PROJ") && [[ $(grep -n "Starting with main.go" <<<"$out" | cut -d: -f1) -lt $(grep -n "Flags are parsed" <<<"$out" | cut -d: -f1) ]]'
+check "opencode: edited files, not read ones" 'out=$(oc --dir "$PROJ") && grep -q "main.go" <<<"$out" && grep -q "flags.go" <<<"$out" && ! grep -q READ-ONLY-FILE <<<"$out"'
+check "opencode: no reasoning or synthetic text" 'out=$(oc --dir "$PROJ") && ! grep -q -e PRIVATE-REASONING -e SYNTHETIC-MARK <<<"$out"'
+check "opencode: skips subagent and archived sessions" 'out=$(oc --dir "$PROJ") && ! grep -q -e SUBAGENT-MARK -e ARCHIVED-MARK <<<"$out"'
+check "opencode: another directory is not mixed in" 'out=$(oc --dir "$PROJ") && ! grep -q OTHER-PROJECT-MARK <<<"$out" && oc --dir "$OTHER" | grep -q OTHER-PROJECT-MARK'
+check "opencode: a quote in the path is safe" 'oc --dir "$QUOTED" | grep -q QUOTE-DIR-MARK'
+check "opencode: without --dir, the newest session and its directory" 'out=$(oc) && grep -q "^Directory: $OTHER$" <<<"$out"'
+check "opencode: no session for a directory" '! oc --dir "$AGENT_RELAY_STATE"'
+out=$(relay handoff --no-launch --from opencode --to mock-beta --dir "$PROJ" 2>/dev/null)
+check "opencode: handoff carries the conversation" 'grep -q "Next: port the config loader" "$PROJ/.relay/handoff.md" && grep -q "## Files opencode edited" "$PROJ/.relay/handoff.md"'
+check "opencode: handoff redacts secrets" '! grep -q supersecretvalue "$PROJ/.relay/handoff.md"'
+check "opencode: the database is never written" '[[ $(sha256sum "$AGENT_RELAY_OPENCODE_DB") == "$sum_before" ]]'
+
+# opencode 1 layout: no session_v2, the role inside the message data.
+mv "$AGENT_RELAY_OPENCODE_DB" "$FIX/opencode2.db"
+sqlite3 "$AGENT_RELAY_OPENCODE_DB" <<SQL
+create table session (id text primary key, parent_id text, directory text not null,
+  time_updated integer not null, time_archived integer);
+create table message (id text primary key, session_id text not null, time_created integer not null, data text not null);
+create table part (id text primary key, message_id text not null, session_id text not null, data text not null);
+insert into session values ('ses_old', null, $(q "$PROJ"), 100, null);
+insert into message values ('msg_1', 'ses_old', 1, $(q "$(msg '{role: "user"}')"));
+insert into part values ('prt_1', 'msg_1', 'ses_old', $(q "$(msg '{type: "text", text: "Rename the package."}')"));
+insert into part values ('prt_2', 'msg_1', 'ses_old', $(q "$(msg '{type: "text", synthetic: true, text: "SYNTHETIC-MARK"}')"));
+insert into message values ('msg_2', 'ses_old', 2, $(q "$(msg '{role: "assistant"}')"));
+insert into part values ('prt_3', 'msg_2', 'ses_old', $(q "$(msg '{type: "text", text: "Renamed in go.mod."}')"));
+insert into part values ('prt_4', 'msg_2', 'ses_old', $(q "$(msg --arg f "$PROJ/go.mod" '{type: "tool", tool: "edit", state: {input: {filePath: $f}}}')"));
+SQL
+check "opencode 1: reads the older layout" 'out=$(oc --dir "$PROJ") && grep -q "Rename the package" <<<"$out" && grep -q "Renamed in go.mod" <<<"$out" && grep -q "go.mod$" <<<"$out" && ! grep -q SYNTHETIC-MARK <<<"$out"'
+rm -f "$AGENT_RELAY_OPENCODE_DB"
+check "opencode: no database falls back to git state" 'relay handoff --no-launch --from opencode --to mock-beta --dir "$PROJ" >/dev/null 2>&1 && grep -q "No opencode session" "$PROJ/.relay/handoff.md"'
+
+# ---------- pi (JSONL tree) ----------
+
+pi_dir() { local n=${1#/}; echo "$AGENT_RELAY_PI_SESSIONS/--${n//[\/\\:]/-}--"; }
+mkdir -p "$(pi_dir "$PROJ")" "$(pi_dir "$OTHER")"
+PI_FILE="$(pi_dir "$PROJ")/2026-12-01T10-00-00-000Z_aaaa.jsonl"
+{
+  jq -nc --arg cwd "$PROJ" '{type: "session", version: 3, id: "s1", timestamp: "2026-12-01T10:00:00Z", cwd: $cwd}'
+  jq -nc '{type: "message", id: "e1", parentId: null, message: {role: "system", content: "SYSTEM-PROMPT-MARK"}}'
+  jq -nc '{type: "message", id: "e2", parentId: "e1", message: {role: "user", content: "Add retries to the HTTP client."}}'
+  jq -nc '{type: "message", id: "e3", parentId: "e2", message: {role: "assistant", content: [{type: "text", text: "ABANDONED-BRANCH-MARK"}]}}'
+  jq -nc --arg f "$PROJ/client.go" '{type: "message", id: "e4", parentId: "e2", message: {role: "assistant", content: [
+    {type: "thinking", thinking: "PRIVATE-THINKING"},
+    {type: "text", text: "Retries are in. Next: add jitter to the backoff."},
+    {type: "toolCall", id: "t1", name: "edit", arguments: {path: $f}},
+    {type: "toolCall", id: "t2", name: "read", arguments: {path: "/etc/READ-ONLY-FILE"}}]}}'
+  echo '{"this line is broken'
+  jq -nc '{type: "message", id: "e5", parentId: "e4", message: {role: "toolResult", toolName: "edit", content: [{type: "text", text: "TOOL-RESULT-MARK"}]}}'
+  jq -nc '{type: "message", id: "e6", parentId: "e5", message: {role: "user", content: [{type: "text", text: "Also log each retry."}]}}'
+  jq -nc '{type: "label", id: "e7", parentId: "e6", targetId: "e2", label: "start"}'
+} >"$PI_FILE"
+touch -d '2026-12-01 10:00' "$PI_FILE"
+# Same folder name, different directory: pi maps both "/" and "-" to "-".
+jq -nc --arg cwd "$PROJ-x" '{type: "session", version: 3, id: "s2", cwd: $cwd}' >"$(pi_dir "$PROJ")/2026-12-02_bbbb.jsonl"
+jq -nc '{type: "message", id: "x1", parentId: null, message: {role: "user", content: "COLLIDING-DIR-MARK"}}' >>"$(pi_dir "$PROJ")/2026-12-02_bbbb.jsonl"
+touch -d '2026-12-02 10:00' "$(pi_dir "$PROJ")/2026-12-02_bbbb.jsonl"
+OTHER_PI="$(pi_dir "$OTHER")/2026-12-03_cccc.jsonl"
+{
+  jq -nc --arg cwd "$OTHER" '{type: "session", version: 3, id: "s3", cwd: $cwd}'
+  jq -nc '{type: "message", id: "o1", parentId: null, message: {role: "user", content: "OTHER-PROJECT-MARK"}}'
+} >"$OTHER_PI"
+touch -d '2026-12-03 10:00' "$OTHER_PI"
+
+pi() { "$CLI" transcript --from pi "$@"; }
+check "pi: reads the session for the directory" 'out=$(pi --dir "$PROJ") && grep -q "^Session: $PI_FILE$" <<<"$out" && grep -q "^\*\*User:\*\* Add retries" <<<"$out"'
+check "pi: string and block content, in order" 'out=$(pi --dir "$PROJ") && [[ $(grep -n "Retries are in" <<<"$out" | cut -d: -f1) -lt $(grep -n "Also log each retry" <<<"$out" | cut -d: -f1) ]]'
+check "pi: follows the current branch only" '! pi --dir "$PROJ" | grep -q ABANDONED-BRANCH-MARK'
+check "pi: no system, thinking or tool output" '! pi --dir "$PROJ" | grep -q -e SYSTEM-PROMPT-MARK -e PRIVATE-THINKING -e TOOL-RESULT-MARK'
+check "pi: edited files, not read ones" 'out=$(pi --dir "$PROJ") && grep -q "client.go$" <<<"$out" && ! grep -q READ-ONLY-FILE <<<"$out"'
+check "pi: a session from a colliding folder name is not used" '! pi --dir "$PROJ" | grep -q COLLIDING-DIR-MARK'
+check "pi: without --dir, the newest session and its directory" 'out=$(pi) && grep -q "^Directory: $OTHER$" <<<"$out"'
+check "pi: handoff carries the conversation" 'relay handoff --no-launch --from pi --to mock-beta --dir "$PROJ" >/dev/null 2>&1 && grep -q "Next: add jitter" "$PROJ/.relay/handoff.md" && grep -q "## Files pi edited" "$PROJ/.relay/handoff.md"'
+pi_v1="$(pi_dir "$OTHER")/2026-12-04_dddd.jsonl"
+{
+  jq -nc --arg cwd "$OTHER" '{type: "session", id: "s4", cwd: $cwd}'
+  jq -nc '{type: "message", message: {role: "user", content: "LINEAR-SESSION-MARK"}}'
+} >"$pi_v1"
+touch -d '2026-12-04 10:00' "$pi_v1"
+check "pi: an old session without ids is read in order" 'pi --dir "$OTHER" | grep -q LINEAR-SESSION-MARK'
+check "an agent Relay cannot read says so" 'relay handoff --no-launch --from codex --to mock-beta --dir "$PROJ" >/dev/null 2>&1 && grep -q "cannot read codex" "$PROJ/.relay/handoff.md"'
+
+# ---------- Where the next agent opens (--via) ----------
+# Every program a launch could reach is a stub that only records its
+# arguments, so no real agent, app or T3 thread ever starts.
+
+STUB="$AGENT_RELAY_STATE/stubs"
+CALLS="$AGENT_RELAY_STATE/calls"
+mkdir -p "$STUB" "$CALLS" "$FIX/usage"
+for name in t3 claude-desktop xdg-open xdg-mime omarchy-agent omarchy-default-agent; do
+  cat >"$STUB/$name" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$CALLS/$name"
+case "$name \$1 \$2" in
+"t3 thread list") [[ \${T3_STUB:-up} == up ]] || exit 1; cat "$FIX/t3-threads.json" ;;
+"t3 thread start") echo '{"threadId":"stub"}' ;;
+"xdg-mime query"*) [[ \${CLAUDE_URL_HANDLER:-} == yes ]] && echo claude.desktop ;;
+esac
+exit 0
+EOF
+  chmod +x "$STUB/$name"
+done
+for name in t3 claude-desktop xdg-open xdg-mime omarchy-agent; do
+  [[ $(PATH="$STUB:$PATH" command -v "$name") == "$STUB/$name" ]] ||
+    { echo "FAIL the $name stub does not shadow the real one; stopping before any launch"; exit 1; }
+done
+
+cat >"$FIX/t3-settings.json" <<'EOF'
+{"providerInstances": {
+  "claudeAgent": {"driver": "claudeAgent"},
+  "work-claude": {"driver": "claudeAgent", "enabled": true},
+  "codex": {"driver": "codex", "enabled": false},
+  "opencode": {"driver": "opencode", "enabled": true}}}
+EOF
+cat >"$FIX/t3-threads.json" <<'EOF'
+[{"providerInstanceId": "opencode", "model": "big-pickle", "updatedAt": "2026-12-08T20:00:00Z"},
+ {"providerInstanceId": "work-claude", "model": "claude-old", "updatedAt": "2026-12-01T10:00:00Z"},
+ {"providerInstanceId": "claudeAgent", "model": "claude-opus-5-5", "updatedAt": "2026-12-07T10:00:00Z"},
+ {"providerInstanceId": "codex", "model": "gpt-x", "updatedAt": "2026-12-08T21:00:00Z"},
+ {"providerInstanceId": "pi", "model": "pi-default", "updatedAt": "2026-12-05T10:00:00Z"}]
+EOF
+
+real() {
+  PATH="$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$FIX/no-default" \
+    AGENT_RELAY_T3_SETTINGS="$FIX/t3-settings.json" "$CLI" "$@"
+}
+# Waits for a stub to be called, since launches run in the background.
+called() { local i; for i in $(seq 40); do [[ -s $CALLS/$1 ]] && return 0; sleep 0.05; done; return 1; }
+# Waits a moment, then makes sure a stub was never called.
+not_called() { sleep 0.3; [[ ! -e $CALLS/$1 ]]; }
+fresh() { rm -f "$CALLS"/*; }
+# Hands off from opencode in the fixture project; prints where it opened.
+via() {
+  fresh
+  local g=()
+  if [[ $1 == --via ]]; then g=(--via "$2"); shift 2; fi
+  real "${g[@]}" handoff --from opencode --dir "$PROJ" "$@" 2>&1 >/dev/null | tail -n1
+}
+
+out=$(via --via t3 --to claude)
+check "t3: opens in T3 Code when it knows the project" '[[ $out == "opened: t3" ]]'
+check "t3: newest thread of that agent picks provider and model" 'called t3 && grep -q -- "--provider claudeAgent --model claude-opus-5-5" "$CALLS/t3"'
+check "t3: the thread runs in the project with the handoff prompt" 'grep -q "^thread start \. Read .relay/handoff.md" "$CALLS/t3"'
+check "t3: no other launcher runs" 'not_called claude-desktop && not_called omarchy-agent'
+check "t3: is the default" '[[ $(via --to claude) == "opened: t3" ]]'
+check "t3: the log says where it opened" '[[ $(jq -r .via <<<"$(tail -n1 "$AGENT_RELAY_STATE/handoffs.jsonl")") == t3 ]]'
+
+out=$(T3_STUB=down via --to claude)
+check "desktop: T3 not running falls back to the desktop app" '[[ $out == "opened: desktop" ]] && ! grep -q "thread start" "$CALLS/t3"'
+check "desktop: Claude opens a new session with the prompt and folder" 'called claude-desktop && grep -q "^claude://code/new?q=Read%20.relay%2Fhandoff.md" "$CALLS/claude-desktop" && grep -qF "folder=$(jq -rn --arg s "$PROJ" "\$s|@uri")" "$CALLS/claude-desktop"'
+check "desktop: no terminal as well" 'not_called omarchy-agent'
+
+out=$(via --to codex)
+check "t3: a switched-off provider is not used" '[[ $out == "opened: terminal" ]] && ! grep -q "thread start" "$CALLS/t3"'
+check "terminal: falls back to the agent CLI" 'called omarchy-agent && grep -q "^--agent codex --prompt Read .relay/handoff.md" "$CALLS/omarchy-agent"'
+
+out=$(via --to pi)
+check "t3: pi opens in T3 Code through its pi driver" '[[ $out == "opened: t3" ]] && grep -q -- "--provider pi --model pi-default" "$CALLS/t3"'
+
+out=$(via --to hermes)
+check "t3: an agent T3 has no thread for falls back to the CLI" '[[ $out == "opened: terminal" ]] && ! grep -q "thread start" "$CALLS/t3" && called omarchy-agent && grep -q "^--agent hermes " "$CALLS/omarchy-agent"'
+
+out=$(via --via desktop --to claude)
+check "desktop: --via desktop skips T3 Code" '[[ $out == "opened: desktop" ]] && not_called t3'
+
+out=$(via --via terminal --to claude)
+check "terminal: --via terminal only opens the CLI" '[[ $out == "opened: terminal" ]] && called omarchy-agent && not_called t3 && not_called claude-desktop'
+
+check "rejects an unknown --via" '! real --via browser status'
+check "--no-launch opens nothing" 'fresh; real handoff --no-launch --from opencode --to claude --dir "$PROJ" && not_called t3 && not_called claude-desktop && not_called omarchy-agent'
+
+"$CLI" mock clean >/dev/null
+check "clean removes mock state" '[[ ! -d $AGENT_RELAY_STATE/mock ]]'
+
+echo
+((failed)) && echo "$failed of $total failed" || echo "all $total passed"
+exit $((failed > 0))

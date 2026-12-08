@@ -1,0 +1,114 @@
+.pragma library
+
+// Pure helpers for the Agent Relay widget: they turn the CLI's
+// `agent-relay status --json` output into a clean object and decide when to
+// notify. Nothing here touches files or processes, so tests/model.test.js can
+// run it under node.
+
+var ID_RE = /^[a-z][a-z0-9-]{0,31}$/
+
+function text(v, max) {
+  if (typeof v !== "string") return ""
+  return v.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, max || 80)
+}
+
+function validId(v) { return typeof v === "string" && ID_RE.test(v) }
+
+function pct(v) {
+  var n = Number(v)
+  if (!isFinite(n)) return 0
+  return Math.max(0, Math.min(100, Math.round(n)))
+}
+
+function cleanAgent(a) {
+  if (!a || typeof a !== "object" || !validId(a.id)) return null
+  return {
+    id: a.id,
+    name: text(a.name, 40) || a.id,
+    installed: a.installed === true,
+    hasLimits: a.hasLimits === true,
+    percent: pct(a.percent),
+    window: text(a.window, 40),
+    resetsAt: text(a.resetsAt, 40),
+    stale: a.stale === true,
+    over: a.over === true
+  }
+}
+
+function cleanHandoff(h) {
+  if (!h || typeof h !== "object" || !validId(h.from) || !validId(h.to)) return null
+  return { at: text(h.at, 40), from: h.from, to: h.to, dir: text(h.dir, 400), file: text(h.file, 500) }
+}
+
+// The status object, or null when the output isn't a status this widget
+// understands.
+function parseStatus(raw) {
+  var s
+  try { s = JSON.parse(raw) } catch (e) { return null }
+  if (!s || typeof s !== "object" || !Array.isArray(s.agents)) return null
+  var agents = []
+  for (var i = 0; i < s.agents.length && agents.length < 32; i++) {
+    var a = cleanAgent(s.agents[i])
+    if (a) agents.push(a)
+  }
+  var current = validId(s.current) ? s.current : ""
+  var next = validId(s.next) ? s.next : ""
+  return {
+    mode: s.mode === "mock" ? "mock" : "real",
+    threshold: pct(s.threshold) || 90,
+    current: current,
+    next: next,
+    alert: s.alert === true && current !== "",
+    agents: agents,
+    lastHandoff: cleanHandoff(s.lastHandoff)
+  }
+}
+
+function find(status, id) {
+  if (!status || !id) return null
+  for (var i = 0; i < status.agents.length; i++)
+    if (status.agents[i].id === id) return status.agents[i]
+  return null
+}
+
+// Agents the current one can hand off to: installed, not itself, and not
+// near their own limit. The suggested one comes first.
+function targets(status) {
+  if (!status) return []
+  var list = status.agents.filter(function(a) {
+    return a.installed && a.id !== status.current && !a.over
+  })
+  list.sort(function(x, y) { return (y.id === status.next) - (x.id === status.next) })
+  return list
+}
+
+// The key of the alert that should notify now, or "" when nothing should.
+// One notification per crossing: the same agent staying over the threshold
+// doesn't notify again; dropping back under it and crossing again does.
+function alertKey(status) {
+  if (!status || !status.alert) return ""
+  return status.mode + ":" + status.current
+}
+
+function shouldNotify(status, lastKey) {
+  var key = alertKey(status)
+  return key !== "" && key !== lastKey
+}
+
+// "2026-12-08T17:22:06+00:00" → minutes until then (0 when past or unknown).
+function minutesUntil(iso, now) {
+  var t = Date.parse(iso)
+  if (!isFinite(t)) return 0
+  return Math.max(0, Math.round((t - now) / 60000))
+}
+
+// Minutes → a translation key and its numbers: "19d 4h" past two days,
+// "1h 12m" past an hour, "45m" below that.
+function durationParts(m) {
+  if (m >= 2 * 24 * 60) {
+    var h = Math.floor(m / 60)
+    return h % 24 === 0 ? ["duration.d", Math.floor(h / 24)] : ["duration.dh", Math.floor(h / 24), h % 24]
+  }
+  if (m >= 60) return ["duration.hm", Math.floor(m / 60), m % 60]
+  return ["duration.m", m]
+}

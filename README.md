@@ -1,0 +1,124 @@
+# Agent Relay
+
+![Agent Relay](preview.png)
+
+An Omarchy shell plugin. When the coding agent you use nears its usage limit,
+the bar icon turns red, and you can hand the task to another agent. The next
+agent starts with a written handoff, so you don't have to explain the work again.
+
+## What a handoff contains
+
+`.relay/handoff.md` in the project folder, with:
+
+- the last messages of the agent's session in that directory
+- the files it edited
+- the git branch, status and diff stat
+- a "continue from here" task
+
+Secrets that look like API keys or tokens are redacted. The file is mode
+`0600`, and `.relay/` is added to `.git/info/exclude`.
+
+Sessions are read for **Claude Code** (`~/.claude/projects/`), **opencode**
+(`~/.local/share/opencode/opencode.db`, opened read-only) and **pi**
+(`~/.pi/agent/sessions/`). For any other agent, or when no session exists for
+the directory, the handoff is written from the git state alone.
+
+Agent Relay only reads files. It never calls a model or an API.
+
+## Where the next agent opens
+
+The `via` setting picks the first place to try. Each one falls back to the next:
+
+1. **T3 Code** (`t3`): starts a thread in the project with `t3 thread start`.
+   T3 must be running and know the directory as a project. The thread reuses the
+   provider and model of the newest thread on the same agent. Providers that are
+   switched off in T3 are skipped.
+2. **Desktop app** (`desktop`): Claude's app opens a new Claude Code session with
+   the prompt filled in and the folder attached. You press send.
+3. **Terminal** (`terminal`): `omarchy-agent --agent <id> --prompt …`. This is
+   always the last fallback.
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/YoussofAshraf/omarchy-agent-relay.git --enable
+omarchy bar put io.github.youssofashraf.agent-relay --section right
+```
+
+To check a clone before installing, run `omarchy plugin validate .` in it.
+
+## Remove
+
+```bash
+omarchy plugin remove io.github.youssofashraf.agent-relay
+rm -rf ~/.local/state/agent-relay   # optional: handoff log and mock state
+```
+
+`omarchy plugin remove` disables the plugin and deletes its folder. Handoff
+files stay in the project folders where they were written. Delete a project's
+`.relay/` folder to remove them.
+
+## Settings
+
+| Setting | Default |
+|---|---|
+| `mock` | `false`. Two fake agents, `mock-alpha` and `mock-beta`, that spend no tokens |
+| `threshold` | `90`. Percent of the agent's highest limit |
+| `order` | `"claude codex opencode pi"`. Agents to prefer as the next one |
+| `refreshSec` | `30` |
+| `autoHandoff` | `false`. Hand off by itself instead of only notifying |
+| `via` | `"t3"`. `"t3"`, `"desktop"` or `"terminal"` |
+
+Change one with `omarchy bar set io.github.youssofashraf.agent-relay <setting> <value> --json`.
+
+## Command line
+
+The plugin runs `bin/agent-relay`, which you can also use from a terminal:
+
+```bash
+bin/agent-relay status                 # each agent's usage and the next one
+bin/agent-relay handoff --no-launch    # write the handoff only
+bin/agent-relay handoff --to pi        # hand off to a specific agent
+bin/agent-relay --via terminal handoff # skip T3 Code and the desktop app
+bin/agent-relay log                    # past handoffs
+bin/agent-relay transcript --from opencode --dir .
+```
+
+## Try it without spending tokens
+
+Mock mode uses two fake agents and launches nothing real:
+
+```bash
+bin/agent-relay mock setup
+bin/agent-relay mock set mock-alpha 95
+bin/agent-relay --mock handoff
+bin/agent-relay mock clean
+```
+
+In the panel, set `mock` to `true`, then use **Alpha → 95%** and **Hand off to Mock Beta**.
+
+## Dependencies
+
+- Required: `bash`, `jq`, `git`, and GNU `coreutils`, `findutils`, `sed`, `gawk` (usually already installed on Omarchy).
+- Optional, for opencode sessions: `sqlite3`. Without it, opencode handoffs use the git state alone.
+- Optional, for T3 Code: the `t3` command.
+- Optional, for the desktop app: `claude-desktop` or an `xdg-open` handler for `claude://`.
+- Optional, for the terminal fallback and notifications: `omarchy-agent`, `omarchy-notification-send`, `omarchy-default-agent`.
+
+## Notes
+
+- Usage numbers come from Omarchy's Agents panel records
+  (`~/.local/state/omarchy/agents/usage/`), so they are only as fresh as those.
+- The plugin changes no configuration on its own. Settings change only when you change them.
+
+## Development
+
+```bash
+node tests/model.test.js   # parsing, alerts, duration formatting
+bash tests/cli.test.sh     # every launcher is stubbed; runs in a temp dir
+omarchy plugin validate .
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).

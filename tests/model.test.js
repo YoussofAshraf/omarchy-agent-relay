@@ -1,0 +1,54 @@
+// Run: node tests/model.test.js
+const fs = require("fs")
+const M = {}
+const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
+new Function("exports", src + "\nObject.assign(exports,{text,validId,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
+
+const ok = {
+  mode: "mock", threshold: 90, current: "mock-alpha", next: "mock-beta", alert: true,
+  agents: [
+    { id: "mock-alpha", name: "Mock Alpha", installed: true, hasLimits: true, percent: 95, window: "Session (5-hour)", over: true },
+    { id: "mock-beta", name: "Mock Beta", installed: true, hasLimits: true, percent: 10, window: "Session (5-hour)", over: false },
+    { id: "codex", name: "Codex", installed: false, hasLimits: false, percent: 0 },
+    { id: "pi", name: "Pi", installed: true, hasLimits: false, percent: 0, over: false },
+    { id: "../evil", name: "x", installed: true },
+    "junk"
+  ],
+  lastHandoff: { at: "2026-12-08T14:22:06Z", from: "mock-alpha", to: "mock-beta", dir: "/tmp/r", file: "/tmp/r/.relay/h.md" }
+}
+const s = M.parseStatus(JSON.stringify(ok))
+const quiet = M.parseStatus(JSON.stringify(Object.assign({}, ok, { alert: false })))
+
+const cases = [
+  ["parses a status", s !== null && s.mode === "mock" && s.current === "mock-alpha"],
+  ["drops invalid agents", s.agents.length === 4 && !M.find(s, "../evil")],
+  ["rejects bad JSON", M.parseStatus("{nope") === null],
+  ["rejects a non-status", M.parseStatus('{"agents": 3}') === null],
+  ["unknown mode is real", M.parseStatus('{"mode":"x","agents":[]}').mode === "real"],
+  ["clamps percent", M.pct(250) === 100 && M.pct(-3) === 0 && M.pct("x") === 0],
+  ["strips control characters", M.text("a\u0007b\nc", 10) === "a b c"],
+  ["truncates names", M.parseStatus(JSON.stringify({ agents: [{ id: "a", name: "n".repeat(99) }] })).agents[0].name.length === 40],
+  ["alert needs a current agent", M.parseStatus('{"alert":true,"current":"","agents":[]}').alert === false],
+  ["bad lastHandoff is null", M.parseStatus('{"agents":[],"lastHandoff":{"from":"a b","to":"c"}}').lastHandoff === null],
+  ["targets skip current, over and uninstalled", M.targets(s).map(a => a.id).join() === "mock-beta,pi"],
+  ["suggested target first", M.targets(Object.assign({}, s, { next: "pi" }))[0].id === "pi"],
+  ["notifies on first crossing", M.shouldNotify(s, "") === true],
+  ["does not repeat for the same crossing", M.shouldNotify(s, M.alertKey(s)) === false],
+  ["no alert, no notification", M.shouldNotify(quiet, "") === false && M.alertKey(quiet) === ""],
+  ["a new current agent notifies again", M.shouldNotify(Object.assign({}, s, { current: "mock-beta" }), M.alertKey(s)) === true],
+  ["minutes until reset", M.minutesUntil("2026-12-08T17:00:00Z", Date.parse("2026-12-08T16:00:00Z")) === 60],
+  ["minutes below an hour", JSON.stringify(M.durationParts(45)) === '["duration.m",45]'],
+  ["hours and minutes", JSON.stringify(M.durationParts(72)) === '["duration.hm",1,12]'],
+  ["a day and a half stays in hours", JSON.stringify(M.durationParts(36 * 60)) === '["duration.hm",36,0]'],
+  ["days and hours past two days", JSON.stringify(M.durationParts(19 * 1440 + 4 * 60 + 30)) === '["duration.dh",19,4]'],
+  ["whole days drop the hours", JSON.stringify(M.durationParts(5 * 1440 + 20)) === '["duration.d",5]'],
+  ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0]
+]
+
+let failed = 0
+for (const [name, pass] of cases) {
+  if (!pass) failed++
+  console.log((pass ? "ok   " : "FAIL ") + name)
+}
+console.log(failed ? `${failed} failed` : `all ${cases.length} passed`)
+process.exit(failed ? 1 : 0)
