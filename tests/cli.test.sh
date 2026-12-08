@@ -78,6 +78,10 @@ check "planted link target is untouched" '[[ $(cat "$VICTIM/keep.txt") == keep ]
 check "new handoff is private" '[[ $(stat -c %a "$out") == 600 ]]'
 mkdir -p "$AGENT_RELAY_STATE/real2"
 check "mock agent refuses a .relay symlink" 'ln -s "$VICTIM" "$AGENT_RELAY_STATE/real2/.relay" && ! relay mock agent mock-alpha "$AGENT_RELAY_STATE/real2" x && [[ $(ls "$VICTIM") == keep.txt ]]'
+mkdir -p "$AGENT_RELAY_STATE/real3/.relay"; ln -s "$VICTIM/keep.txt" "$AGENT_RELAY_STATE/real3/.relay/continued-by-mock-beta.txt"
+relay mock agent mock-beta "$AGENT_RELAY_STATE/real3" x >/dev/null 2>&1
+check "mock marker replaces a planted link" '[[ ! -L $AGENT_RELAY_STATE/real3/.relay/continued-by-mock-beta.txt ]] && grep -q "Continued by mock-beta" "$AGENT_RELAY_STATE/real3/.relay/continued-by-mock-beta.txt"'
+check "planted marker target is untouched" '[[ $(cat "$VICTIM/keep.txt") == keep ]]'
 check "rejects a bad threshold" '! "$CLI" --threshold 0 status'
 check "rejects a bad mock percent" '! "$CLI" mock set mock-alpha 300'
 check "--dir overrides the transcript" 'd=$(mktemp -d) && relay handoff --no-launch --to mock-alpha --dir "$d" && [[ -f $d/.relay/handoff.md ]] && rm -rf "$d"'

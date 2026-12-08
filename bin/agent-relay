@@ -849,7 +849,12 @@ mock_agent() {
   echo
   local relay_dir
   relay_dir=$(private_relay_dir "$dir") || exit 1
-  printf 'Continued by %s at %s\n' "$id" "$(now_iso)" >"$relay_dir/continued-by-$id.txt"
+  # Write the marker to a fresh private file, then rename it over the final
+  # name, so a link already sitting at that name is replaced, not followed.
+  local marker
+  marker=$(mktemp "$relay_dir/.continued-by-XXXXXX") || die "cannot write in $relay_dir"
+  printf 'Continued by %s at %s\n' "$id" "$(now_iso)" >>"$marker"
+  mv -fT "$marker" "$relay_dir/continued-by-$id.txt" || { rm -f "$marker"; die "cannot write in $relay_dir"; }
   echo "$id" >"$MOCK_ROOT/current"
   mkdir -p "$MOCK_ROOT/sessions/$id"
   mock_line user "$dir" "$(jq -n --arg p "$prompt" '$p')" >>"$MOCK_ROOT/sessions/$id/session.jsonl"
