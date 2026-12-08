@@ -269,10 +269,15 @@ printf '#!/bin/bash\nfor a; do [[ $a == check-ignore ]] && exit 1; done\nexec %q
 check "ignore: no transcript when git would not ignore it" 'out=$(PATH="$GITSTUB:$PATH" relay handoff --no-launch --from mock-alpha --to mock-beta --dir "$IGN" 2>&1); [[ $? -ne 0 ]] && grep -q "would not ignore" <<<"$out" && ! ls "$IGN/.relay"/handoff-* 2>/dev/null | grep -q .'
 
 PRUNE="$FIX/prune"; mkdir -p "$PRUNE/.relay"; chmod 700 "$PRUNE/.relay"
-for n in $(seq -w 1 12); do echo old >"$PRUNE/.relay/handoff-20200101-0000$n-aaaaaa.md"; done
+for n in 01 02 03; do echo theirs >"$PRUNE/.relay/handoff-20200101-0000$n-aaaaaa.md"; done
 echo keep >"$PRUNE/.relay/notes.txt"
-out=$(relay handoff --no-launch --from codex --to mock-beta --dir "$PRUNE" 2>/dev/null)
-check "keeps only the 10 newest handoffs" '[[ $(ls "$PRUNE/.relay" | grep -c "^handoff-.*\.md$") == 10 && -f $out ]] && ! [[ -e $PRUNE/.relay/handoff-20200101-000001-aaaaaa.md ]] && [[ -f $PRUNE/.relay/notes.txt ]]'
+made=()
+for i in $(seq 1 12); do made+=("$(relay handoff --no-launch --from codex --to mock-beta --dir "$PRUNE" 2>/dev/null)"); done
+# Swapped after Relay wrote it (new inode): no longer Relay's file, so it is kept.
+cp "${made[2]}" "$PRUNE/swap.tmp" && mv -f "$PRUNE/swap.tmp" "${made[2]}"
+relay handoff --no-launch --from codex --to mock-beta --dir "$PRUNE" >/dev/null 2>&1
+check "retention keeps the 10 newest Relay handoffs" '[[ ! -e ${made[0]} && ! -e ${made[1]} && -f ${made[3]} && -f ${made[11]} && $(ls "$PRUNE/.relay" | grep -c "^handoff-.*\.md$") == 14 ]]'
+check "retention keeps files Relay did not write" '[[ $(cat "$PRUNE"/.relay/handoff-20200101-0000{01,02,03}-aaaaaa.md | grep -c theirs) == 3 && -f $PRUNE/.relay/notes.txt && -f ${made[2]} ]]'
 
 # The fake agent only shows a handoff file Relay wrote.
 SHOWN="$FIX/shown"; mkdir -p "$SHOWN/.relay"; chmod 700 "$SHOWN/.relay"
