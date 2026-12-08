@@ -15,15 +15,20 @@ agent starts with a written handoff, so you don't have to explain the work again
 - the git branch, status and diff stat
 - a "continue from here" task
 
-Secrets that look like API keys or tokens are redacted. The file is mode
-`0600`, and `.relay/` is added to `.git/info/exclude`.
+Secrets that look like API keys or tokens are redacted on a best-effort basis.
+`.relay/` is a private folder (`0700`) holding the handoff (`0600`) and a
+`.gitignore` that keeps it out of git.
 
 Sessions are read for **Claude Code** (`~/.claude/projects/`), **opencode**
 (`~/.local/share/opencode/opencode.db`, opened read-only) and **pi**
 (`~/.pi/agent/sessions/`). For any other agent, or when no session exists for
-the directory, the handoff is written from the git state alone.
+the directory, the handoff is written from the git state alone. A session is
+used only when the directory it recorded is the project folder itself.
 
-Agent Relay only reads files. It never calls a model or an API.
+Agent Relay itself never calls a model or an API. Opening the next agent
+does: through T3 Code or the terminal it starts that agent's run, which uses
+that agent's quota. The desktop app waits for you to press send. Use
+`--no-launch` (or leave `autoHandoff` off, the default) to only write the file.
 
 ## Where the next agent opens
 
@@ -99,11 +104,22 @@ In the panel, set `mock` to `true`, then use **Alpha → 95%** and **Hand off to
 
 ## Dependencies
 
-- Required: `bash`, `jq`, `git`, and GNU `coreutils`, `findutils`, `sed`, `gawk` (usually already installed on Omarchy).
+- Required: `bash`, `jq`, `git` 2.40 or newer, and GNU `coreutils`, `findutils`, `sed`, `gawk` (usually already installed on Omarchy).
 - Optional, for opencode sessions: `sqlite3`. Without it, opencode handoffs use the git state alone.
 - Optional, for T3 Code: the `t3` command.
 - Optional, for the desktop app: `claude-desktop` or an `xdg-open` handler for `claude://`.
 - Optional, for the terminal fallback and notifications: `omarchy-agent`, `omarchy-notification-send`, `omarchy-default-agent`.
+
+## Safety
+
+- Relay writes only inside the project's `.relay/` folder (and its own state in
+  `~/.local/state/agent-relay`). It refuses a `.relay` that is a symlink or not
+  yours, creates the handoff exclusively, and replaces `handoff.md` with a rename,
+  so links planted in a project cannot redirect a write.
+- git runs read-only with the project's attributes ignored and fsmonitor,
+  hooks, external diff, textconv and signature checks switched off, so a
+  project's git config cannot make Relay run a command.
+- Real launches pass the prompt as a single argument; nothing is run through a shell.
 
 ## Notes
 

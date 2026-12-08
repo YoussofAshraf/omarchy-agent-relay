@@ -187,8 +187,9 @@ Panel {
     refreshSoon.restart()
   }
 
+  // Only ever opens a handoff file Relay wrote, never an arbitrary path.
   function openFile(path) {
-    if (path) Quickshell.execDetached(["xdg-open", path])
+    if (Model.isHandoffPath(path)) Quickshell.execDetached(["xdg-open", path])
   }
 
   onOpenedChanged: if (opened) { now = Date.now(); message = ""; refresh() }

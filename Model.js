@@ -14,6 +14,13 @@ function text(v, max) {
 
 function validId(v) { return typeof v === "string" && ID_RE.test(v) }
 
+// A handoff file Relay wrote: an absolute path ending in .relay/handoff-*.md,
+// with no "." or ".." segments.
+var HANDOFF_RE = /^\/(?:[^\/\0]+\/)*\.relay\/handoff-[A-Za-z0-9-]+\.md$/
+function isHandoffPath(v) {
+  return typeof v === "string" && v.length < 1000 && HANDOFF_RE.test(v) && !/\/\.\.?\//.test(v)
+}
+
 function pct(v) {
   var n = Number(v)
   if (!isFinite(n)) return 0

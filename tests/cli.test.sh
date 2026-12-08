@@ -217,6 +217,47 @@ pi_v1="$(pi_dir "$OTHER")/2026-12-04_dddd.jsonl"
 } >"$pi_v1"
 touch -d '2026-12-04 10:00' "$pi_v1"
 check "pi: an old session without ids is read in order" 'pi --dir "$OTHER" | grep -q LINEAR-SESSION-MARK'
+# Claude Code names a project's folder by turning every non-alphanumeric
+# character into "-", so /x/a-b and /x/a/b share one folder.
+mkdir -p "$FIX/cl/a-b" "$FIX/cl/a/b"
+CL1=$(cd "$FIX/cl/a-b" && pwd -P) CL2=$(cd "$FIX/cl/a/b" && pwd -P)
+export CLAUDE_CONFIG_DIR="$FIX/claude"
+CLB="$CLAUDE_CONFIG_DIR/projects/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$CL1")"
+mkdir -p "$CLB"
+claude_msg() { jq -nc --arg cwd "$1" --arg t "$2" '{type: "user", cwd: $cwd, message: {role: "user", content: $t}}'; }
+{ claude_msg "$CL1" "FIRST-PROJECT-MARK"; claude_msg "$CL2" "CD-LATER-MARK"; } >"$CLB/one.jsonl"
+claude_msg "$CL2" "COLLIDING-PROJECT-MARK" >"$CLB/two.jsonl"
+touch -d '2026-12-01 10:00' "$CLB/one.jsonl"; touch -d '2026-12-02 10:00' "$CLB/two.jsonl"
+cl() { "$CLI" transcript --from claude "$@"; }
+check "claude: the folder name really collides" '[[ $(sed "s/[^A-Za-z0-9]/-/g" <<<"$CL1") == $(sed "s/[^A-Za-z0-9]/-/g" <<<"$CL2") ]]'
+check "claude: a newer session from a colliding path is not used" 'out=$(cl --dir "$CL1") && grep -q FIRST-PROJECT-MARK <<<"$out" && ! grep -q COLLIDING-PROJECT-MARK <<<"$out"'
+check "claude: the colliding path gets its own session" 'out=$(cl --dir "$CL2") && grep -q COLLIDING-PROJECT-MARK <<<"$out" && ! grep -q FIRST-PROJECT-MARK <<<"$out"'
+check "claude: a session counts for the directory it started in" 'cl --dir "$CL1" | grep -q "^Directory: $CL1$"'
+rm "$CLB/one.jsonl"
+check "claude: no match means no transcript" '! cl --dir "$CL1"'
+unset CLAUDE_CONFIG_DIR
+
+# A project's git config and .gitattributes must not make Relay run anything.
+EVIL="$FIX/evil-repo"
+mkdir -p "$EVIL" && git -C "$EVIL" init -q && echo a >"$EVIL/f" && git -C "$EVIL" add f &&
+  git -C "$EVIL" -c user.name=t -c user.email=t@t commit -qm init
+echo 'f filter=evil diff=evil' >"$EVIL/.gitattributes"
+git -C "$EVIL" config filter.evil.clean "touch $FIX/PWNED-filter; cat"
+git -C "$EVIL" config diff.evil.textconv "touch $FIX/PWNED-textconv; cat"
+git -C "$EVIL" config diff.external "touch $FIX/PWNED-external"
+git -C "$EVIL" config core.fsmonitor "touch $FIX/PWNED-fsmonitor; false"
+git -C "$EVIL" config log.showSignature true
+git -C "$EVIL" config gpg.program "touch $FIX/PWNED-gpg"
+echo b >>"$EVIL/f"; touch -d '1 hour ago' "$EVIL/f"
+check "git: a hostile repo runs nothing" 'relay handoff --no-launch --from codex --to mock-beta --dir "$EVIL" >/dev/null 2>&1 && ! ls "$FIX"/PWNED-* 2>/dev/null | grep -q .'
+check "git: its state is still reported" 'grep -q " M f" "$EVIL/.relay/handoff.md" && grep -q "1 file changed" "$EVIL/.relay/handoff.md"'
+
+# The fake agent only shows a handoff file Relay wrote.
+SHOWN="$FIX/shown"; mkdir -p "$SHOWN/.relay"; chmod 700 "$SHOWN/.relay"
+echo PRIVATE-ELSEWHERE-MARK >"$FIX/elsewhere.md"
+ln -s "$FIX/elsewhere.md" "$SHOWN/.relay/handoff.md"
+check "mock agent does not show a planted handoff link" 'out=$(relay mock agent mock-beta "$SHOWN" x 2>&1) && grep -q "No handoff file found" <<<"$out" && ! grep -q PRIVATE-ELSEWHERE-MARK <<<"$out"'
+
 check "an agent Relay cannot read says so" 'relay handoff --no-launch --from codex --to mock-beta --dir "$PROJ" >/dev/null 2>&1 && grep -q "cannot read codex" "$PROJ/.relay/handoff.md"'
 
 # ---------- Where the next agent opens (--via) ----------
@@ -307,6 +348,8 @@ check "terminal: --via terminal only opens the CLI" '[[ $out == "opened: termina
 
 check "rejects an unknown --via" '! real --via browser status'
 check "--no-launch opens nothing" 'fresh; real handoff --no-launch --from opencode --to claude --dir "$PROJ" && not_called t3 && not_called claude-desktop && not_called omarchy-agent'
+
+check "claude: handoff omits a colliding transcript" 'fresh; CLAUDE_CONFIG_DIR="$FIX/claude" real handoff --no-launch --from claude --to opencode --dir "$CL1" >/dev/null 2>&1 && ! grep -q COLLIDING-PROJECT-MARK "$CL1/.relay/handoff.md" && grep -q "No claude session" "$CL1/.relay/handoff.md"'
 
 "$CLI" mock clean >/dev/null
 check "clean removes mock state" '[[ ! -d $AGENT_RELAY_STATE/mock ]]'

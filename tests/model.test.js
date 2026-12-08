@@ -2,7 +2,7 @@
 const fs = require("fs")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
+new Function("exports", src + "\nObject.assign(exports,{text,validId,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
 
 const ok = {
   mode: "mock", threshold: 90, current: "mock-alpha", next: "mock-beta", alert: true,
@@ -42,6 +42,9 @@ const cases = [
   ["a day and a half stays in hours", JSON.stringify(M.durationParts(36 * 60)) === '["duration.hm",36,0]'],
   ["days and hours past two days", JSON.stringify(M.durationParts(19 * 1440 + 4 * 60 + 30)) === '["duration.dh",19,4]'],
   ["whole days drop the hours", JSON.stringify(M.durationParts(5 * 1440 + 20)) === '["duration.d",5]'],
+  ["opens a handoff file", M.isHandoffPath("/home/u/proj/.relay/handoff-20261208-101010-Ab12Cd.md") === true],
+  ["does not open other paths", ["/etc/passwd", "relative/.relay/handoff-1.md", "/p/.relay/../x/.relay/handoff-1.md",
+    "/p/.relay/handoff-1.md.desktop", "/p/.relay/handoff.md", "", null].every(p => M.isHandoffPath(p) === false)],
   ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0]
 ]
 

@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.0.2"
 STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
 MOCK_ROOT="$STATE/mock"
 REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
@@ -59,6 +59,21 @@ EOF
 
 die() { echo "agent-relay: $*" >&2; exit 1; }
 now_iso() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# A directory's real path, or nothing if it does not exist.
+canon_dir() { [[ -n $1 && -d $1 ]] && (cd "$1" 2>/dev/null && pwd -P) || true; }
+
+# git, reading a project that may not be trustworthy. A project's own config
+# and .gitattributes can name commands (clean filters, textconv, fsmonitor,
+# signature programs) that plain status, diff or log would run. Attributes are
+# read from the empty tree instead of the work tree, and the config entries
+# that run programs are switched off, so these reads never execute anything.
+rgit() {
+  git --no-pager --no-optional-locks \
+    --attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904 \
+    -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false \
+    -c diff.external= -c core.pager=cat "$@"
+}
 
 # ---------- Agents ----------
 
@@ -267,8 +282,11 @@ latest_transcript() {
     if [[ -n $dir ]]; then
       # Claude Code names a project's folder after its path, with every
       # character other than a letter or digit turned into "-".
+      # Distinct paths can share that name, so each file's own working
+      # directory is checked too.
       root="$root/$(sed 's/[^A-Za-z0-9]/-/g' <<<"$dir")"
       depth=1
+      check_cwd=true
     fi
     ;;
   opencode)
@@ -297,7 +315,9 @@ latest_transcript() {
   local file
   while IFS= read -r file; do
     [[ -n $file ]] || continue
-    if $check_cwd && [[ $(transcript_cwd "$id" "$file") != "$dir" ]]; then continue; fi
+    # Only a session whose recorded directory resolves to the requested one
+    # counts; if that cannot be established, no transcript is used.
+    if $check_cwd && [[ $(canon_dir "$(transcript_cwd "$id" "$file")") != "$(canon_dir "$dir")" ]]; then continue; fi
     echo "$file"
     return 0
   done < <(find "$root" -maxdepth "$depth" -name '*.jsonl' -type f -printf '%T@ %p\n' 2>/dev/null \
@@ -314,10 +334,12 @@ transcript_cwd() {
     opencode_sql "$(opencode_db)" "select directory from $table where id = $(sql_quote "$sid")" | head -n1 || true
     ;;
   pi)
-    head -n1 "$ref" | jq -rR 'fromjson? | select(.type == "session") | .cwd // empty | strings' 2>/dev/null || true
+    head -c 65536 "$ref" | head -n1 | jq -rR 'fromjson? | select(.type == "session") | .cwd // empty | strings' 2>/dev/null || true
     ;;
   *)
-    tail -n 200 "$ref" | jq -rR 'fromjson? | .cwd? | strings' 2>/dev/null | tail -n1 || true
+    # Claude Code files a session under the directory it was started in, which
+    # is the first cwd it records (later lines can follow a cd elsewhere).
+    head -n 200 "$ref" | jq -rR 'fromjson? | .cwd? | strings' 2>/dev/null | head -n1 || true
     ;;
   esac
 }
@@ -452,16 +474,14 @@ last_handoff_json() {
   [[ -f $log ]] && tail -n1 "$log" | jq -c '.' 2>/dev/null || echo null
 }
 
-exclude_from_git() {
-  local dir=$1 exclude
-  git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
-  exclude=$(git -C "$dir" rev-parse --git-path info/exclude 2>/dev/null) || return 0
-  [[ $exclude == /* ]] || exclude="$dir/$exclude"
-  # Only ever append to a plain file of ours; never follow a link.
-  [[ -L $exclude || -L $(dirname "$exclude") ]] && return 0
-  [[ ! -e $exclude || ( -f $exclude && -O $exclude ) ]] || return 0
-  mkdir -p "$(dirname "$exclude")"
-  grep -qxF '.relay/' "$exclude" 2>/dev/null || echo '.relay/' >>"$exclude"
+# Keeps .relay out of git with a .gitignore of its own ("*" also covers the
+# .gitignore itself), so Relay never writes anywhere outside .relay.
+ignore_relay_dir() {
+  local relay_dir=$1 tmp
+  [[ -f $relay_dir/.gitignore && ! -L $relay_dir/.gitignore ]] && return 0
+  tmp=$(mktemp "$relay_dir/.gitignore-XXXXXX") || return 0
+  echo '*' >>"$tmp"
+  mv -fT "$tmp" "$relay_dir/.gitignore" || rm -f "$tmp"
 }
 
 # Prints $1/.relay after making sure it is a real directory (not a link) that
@@ -486,19 +506,19 @@ private_relay_dir() {
 
 repo_state() {
   local dir=$1
-  if ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  if ! rgit -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     echo "Not a git repository."
     return
   fi
-  echo "Branch: \`$(git -C "$dir" branch --show-current 2>/dev/null || echo detached)\`"
+  echo "Branch: \`$(rgit -C "$dir" branch --show-current 2>/dev/null || echo detached)\`"
   echo
-  echo "Last commit: $(git -C "$dir" log -1 --format='%h %s' 2>/dev/null | head -c 200 || echo none)"
+  echo "Last commit: $(rgit -C "$dir" log -1 --format='%h %s' 2>/dev/null | head -c 200 || echo none)"
   echo
   echo '```'
-  git -C "$dir" status --short 2>/dev/null | grep -v '^?? \.relay/$' | head -n "$MAX_STATUS_LINES" || true
+  rgit -C "$dir" status --short 2>/dev/null | grep -v '^?? \.relay/$' | head -n "$MAX_STATUS_LINES" || true
   echo '```'
   local stat
-  stat=$(git -C "$dir" diff --stat HEAD 2>/dev/null | tail -n 25 || true)
+  stat=$(rgit -C "$dir" diff --no-ext-diff --no-textconv --stat HEAD 2>/dev/null | tail -n 25 || true)
   if [[ -n $stat ]]; then
     echo
     echo "Uncommitted changes:"
@@ -638,7 +658,7 @@ cmd_handoff() {
   local stamp relay_dir file
   stamp=$(date +%Y%m%d-%H%M%S)
   relay_dir=$(private_relay_dir "$dir") || exit 1
-  exclude_from_git "$dir"
+  ignore_relay_dir "$relay_dir"
   # mktemp creates the file exclusively (O_EXCL) with mode 0600 before any
   # transcript data is written to it.
   file=$(mktemp --suffix=.md "$relay_dir/handoff-$stamp-XXXXXX") || die "cannot create the handoff in $relay_dir"
@@ -839,16 +859,19 @@ mock_agent() {
   echo "Directory: $dir"
   echo "Prompt:    $prompt"
   echo
-  if [[ -f $dir/.relay/handoff.md ]]; then
+  local relay_dir target
+  relay_dir=$(private_relay_dir "$dir") || exit 1
+  # handoff.md is a link Relay made to a handoff file next to it; anything
+  # else is not shown.
+  target=$(readlink "$relay_dir/handoff.md" 2>/dev/null || true)
+  if [[ $target =~ ^handoff-[A-Za-z0-9-]+\.md$ && -f $relay_dir/$target && ! -L $relay_dir/$target ]]; then
     echo "Reading .relay/handoff.md:"
     echo
-    sed 's/^/  │ /' "$dir/.relay/handoff.md"
+    sed 's/^/  │ /' "$relay_dir/$target"
   else
     echo "No handoff file found."
   fi
   echo
-  local relay_dir
-  relay_dir=$(private_relay_dir "$dir") || exit 1
   # Write the marker to a fresh private file, then rename it over the final
   # name, so a link already sitting at that name is replaced, not followed.
   local marker
