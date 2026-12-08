@@ -59,6 +59,25 @@ check "explicit --to an over agent still works" 'relay handoff --no-launch --to 
 check "cannot hand off to itself" '! relay handoff --no-launch --to mock-beta'
 check "rejects an unsafe agent id" '! relay handoff --no-launch --to "../x"'
 check "rejects an uninstalled agent" '! relay handoff --no-launch --to codex'
+
+# A workspace must not be able to point .relay, or the files in it, elsewhere.
+LINKED="$AGENT_RELAY_STATE/linked" VICTIM="$AGENT_RELAY_STATE/victim"
+mkdir -p "$LINKED" "$VICTIM"; chmod 755 "$VICTIM"; echo keep >"$VICTIM/keep.txt"
+ln -s "$VICTIM" "$LINKED/.relay"
+check "refuses a .relay symlink" '! relay handoff --no-launch --to mock-alpha --dir "$LINKED"'
+check "symlink target keeps its mode" '[[ $(stat -c %a "$VICTIM") == 755 ]]'
+check "nothing is written through the symlink" '[[ $(ls "$VICTIM") == keep.txt ]]'
+rm "$LINKED/.relay"; echo x >"$LINKED/.relay"
+check "refuses a .relay that is a file" '! relay handoff --no-launch --to mock-alpha --dir "$LINKED"'
+rm "$LINKED/.relay"; mkdir -m 755 "$LINKED/.relay"
+ln -s "$VICTIM/keep.txt" "$LINKED/.relay/handoff.md"
+out=$(relay handoff --no-launch --to mock-alpha --dir "$LINKED" 2>/dev/null)
+check "tightens an existing .relay to 700" '[[ $(stat -c %a "$LINKED/.relay") == 700 ]]'
+check "replaces a planted handoff.md link" '[[ $(readlink "$LINKED/.relay/handoff.md") == $(basename "$out") ]]'
+check "planted link target is untouched" '[[ $(cat "$VICTIM/keep.txt") == keep ]]'
+check "new handoff is private" '[[ $(stat -c %a "$out") == 600 ]]'
+mkdir -p "$AGENT_RELAY_STATE/real2"
+check "mock agent refuses a .relay symlink" 'ln -s "$VICTIM" "$AGENT_RELAY_STATE/real2/.relay" && ! relay mock agent mock-alpha "$AGENT_RELAY_STATE/real2" x && [[ $(ls "$VICTIM") == keep.txt ]]'
 check "rejects a bad threshold" '! "$CLI" --threshold 0 status'
 check "rejects a bad mock percent" '! "$CLI" mock set mock-alpha 300'
 check "--dir overrides the transcript" 'd=$(mktemp -d) && relay handoff --no-launch --to mock-alpha --dir "$d" && [[ -f $d/.relay/handoff.md ]] && rm -rf "$d"'

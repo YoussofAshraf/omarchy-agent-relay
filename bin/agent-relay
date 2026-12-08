@@ -457,8 +457,31 @@ exclude_from_git() {
   git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
   exclude=$(git -C "$dir" rev-parse --git-path info/exclude 2>/dev/null) || return 0
   [[ $exclude == /* ]] || exclude="$dir/$exclude"
+  # Only ever append to a plain file of ours; never follow a link.
+  [[ -L $exclude || -L $(dirname "$exclude") ]] && return 0
+  [[ ! -e $exclude || ( -f $exclude && -O $exclude ) ]] || return 0
   mkdir -p "$(dirname "$exclude")"
   grep -qxF '.relay/' "$exclude" 2>/dev/null || echo '.relay/' >>"$exclude"
+}
+
+# Prints $1/.relay after making sure it is a real directory (not a link) that
+# belongs to us and that only we can enter. The handoff holds the transcript,
+# so it must never land somewhere the workspace points it at.
+private_relay_dir() {
+  local d
+  d="$(cd "$1" && pwd -P)/.relay" || die "directory not found: $1"
+  if [[ -L $d ]]; then
+    die "$d is a symlink; remove it and try again"
+  elif [[ -e $d ]]; then
+    [[ -d $d && -O $d ]] || die "$d is not a directory you own; remove it and try again"
+  else
+    mkdir -m 700 "$d" || die "cannot create $d"
+  fi
+  # chmod "." from inside the directory, after checking it resolved to itself,
+  # so a link swapped in after the checks above cannot redirect the chmod.
+  (cd "$d" && [[ $(pwd -P) == "$d" && -O . && ! -L $d ]] && chmod 700 .) ||
+    die "$d changed while it was being checked; try again"
+  printf '%s\n' "$d"
 }
 
 repo_state() {
@@ -614,11 +637,11 @@ cmd_handoff() {
 
   local stamp relay_dir file
   stamp=$(date +%Y%m%d-%H%M%S)
-  relay_dir="$dir/.relay"
-  mkdir -p "$relay_dir"
-  chmod 700 "$relay_dir"
+  relay_dir=$(private_relay_dir "$dir") || exit 1
   exclude_from_git "$dir"
-  file="$relay_dir/handoff-$stamp.md"
+  # mktemp creates the file exclusively (O_EXCL) with mode 0600 before any
+  # transcript data is written to it.
+  file=$(mktemp --suffix=.md "$relay_dir/handoff-$stamp-XXXXXX") || die "cannot create the handoff in $relay_dir"
 
   {
     echo "# Handoff: $from_name → $to_name"
@@ -673,9 +696,12 @@ cmd_handoff() {
     echo "middle of an edit, so check the current state of the files before you change"
     echo "anything, and don't redo steps that are already done. When you finish, say what"
     echo "you completed and what is left."
-  } >"$file"
-  chmod 600 "$file"
-  ln -sfn "$(basename "$file")" "$relay_dir/handoff.md"
+  } >>"$file"
+  # Swap the handoff.md link in one rename, so it never points anywhere else.
+  local link
+  link=$(mktemp -u "$relay_dir/.handoff-link-XXXXXX")
+  ln -s "$(basename "$file")" "$link" && mv -fT "$link" "$relay_dir/handoff.md" ||
+    { rm -f "$link"; die "cannot update $relay_dir/handoff.md"; }
 
   local prompt="Read .relay/handoff.md in this directory and continue the task it describes. Agent Relay wrote it because $from_name, the agent that started this task, is near its usage limit."
 
@@ -821,7 +847,9 @@ mock_agent() {
     echo "No handoff file found."
   fi
   echo
-  printf 'Continued by %s at %s\n' "$id" "$(now_iso)" >"$dir/.relay/continued-by-$id.txt"
+  local relay_dir
+  relay_dir=$(private_relay_dir "$dir") || exit 1
+  printf 'Continued by %s at %s\n' "$id" "$(now_iso)" >"$relay_dir/continued-by-$id.txt"
   echo "$id" >"$MOCK_ROOT/current"
   mkdir -p "$MOCK_ROOT/sessions/$id"
   mock_line user "$dir" "$(jq -n --arg p "$prompt" '$p')" >>"$MOCK_ROOT/sessions/$id/session.jsonl"
