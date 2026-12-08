@@ -252,6 +252,28 @@ echo b >>"$EVIL/f"; touch -d '1 hour ago' "$EVIL/f"
 check "git: a hostile repo runs nothing" 'relay handoff --no-launch --from codex --to mock-beta --dir "$EVIL" >/dev/null 2>&1 && ! ls "$FIX"/PWNED-* 2>/dev/null | grep -q .'
 check "git: its state is still reported" 'grep -q " M f" "$EVIL/.relay/handoff.md" && grep -q "1 file changed" "$EVIL/.relay/handoff.md"'
 
+# A handoff is written only where git ignores it.
+IGN="$FIX/ign-repo"
+mkdir -p "$IGN" && git -C "$IGN" init -q && echo a >"$IGN/f" && git -C "$IGN" add f &&
+  git -C "$IGN" -c user.name=t -c user.email=t@t commit -qm init
+mkdir -m 700 "$IGN/.relay"; : >"$IGN/.relay/.gitignore"
+check "ignore: an empty .relay/.gitignore is replaced" 'relay handoff --no-launch --from codex --to mock-beta --dir "$IGN" >/dev/null 2>&1 && [[ $(cat "$IGN/.relay/.gitignore") == "*" ]] && [[ -z $(git -C "$IGN" status --porcelain --untracked-files=all) ]]'
+printf '!*\n' >"$IGN/.relay/.gitignore"
+check "ignore: a .gitignore that un-ignores is replaced" 'relay handoff --no-launch --from codex --to mock-beta --dir "$IGN" >/dev/null 2>&1 && [[ -z $(git -C "$IGN" status --porcelain --untracked-files=all) ]]'
+rm -rf "$IGN/.relay"; mkdir -m 700 "$IGN/.relay" "$IGN/.relay/.gitignore"
+check "ignore: no handoff when the ignore file cannot be written" '! relay handoff --no-launch --from codex --to mock-beta --dir "$IGN" 2>/dev/null && ! ls "$IGN/.relay"/handoff-* 2>/dev/null | grep -q .'
+rm -rf "$IGN/.relay"
+# A git that reports the new handoff as not ignored stops it before any content.
+GITSTUB="$FIX/gitstub"; mkdir -p "$GITSTUB"
+printf '#!/bin/bash\nfor a; do [[ $a == check-ignore ]] && exit 1; done\nexec %q "$@"\n' "$(command -v git)" >"$GITSTUB/git"; chmod +x "$GITSTUB/git"
+check "ignore: no transcript when git would not ignore it" 'out=$(PATH="$GITSTUB:$PATH" relay handoff --no-launch --from mock-alpha --to mock-beta --dir "$IGN" 2>&1); [[ $? -ne 0 ]] && grep -q "would not ignore" <<<"$out" && ! ls "$IGN/.relay"/handoff-* 2>/dev/null | grep -q .'
+
+PRUNE="$FIX/prune"; mkdir -p "$PRUNE/.relay"; chmod 700 "$PRUNE/.relay"
+for n in $(seq -w 1 12); do echo old >"$PRUNE/.relay/handoff-20200101-0000$n-aaaaaa.md"; done
+echo keep >"$PRUNE/.relay/notes.txt"
+out=$(relay handoff --no-launch --from codex --to mock-beta --dir "$PRUNE" 2>/dev/null)
+check "keeps only the 10 newest handoffs" '[[ $(ls "$PRUNE/.relay" | grep -c "^handoff-.*\.md$") == 10 && -f $out ]] && ! [[ -e $PRUNE/.relay/handoff-20200101-000001-aaaaaa.md ]] && [[ -f $PRUNE/.relay/notes.txt ]]'
+
 # The fake agent only shows a handoff file Relay wrote.
 SHOWN="$FIX/shown"; mkdir -p "$SHOWN/.relay"; chmod 700 "$SHOWN/.relay"
 echo PRIVATE-ELSEWHERE-MARK >"$FIX/elsewhere.md"

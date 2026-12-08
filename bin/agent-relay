@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
 MOCK_ROOT="$STATE/mock"
 REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
@@ -20,6 +20,7 @@ SELF="$(readlink -f "${BASH_SOURCE[0]}")"
 MAX_MESSAGES=16
 MAX_MESSAGE_CHARS=1200
 MAX_STATUS_LINES=60
+MAX_HANDOFFS=10
 
 T3_SETTINGS="${AGENT_RELAY_T3_SETTINGS:-${T3CODE_HOME:-$HOME/.t3}/userdata/settings.json}"
 
@@ -475,13 +476,25 @@ last_handoff_json() {
 }
 
 # Keeps .relay out of git with a .gitignore of its own ("*" also covers the
-# .gitignore itself), so Relay never writes anywhere outside .relay.
+# .gitignore itself), so Relay never writes anywhere outside .relay. It is
+# rewritten every time, whatever was there before, and a failure stops the
+# handoff.
 ignore_relay_dir() {
   local relay_dir=$1 tmp
-  [[ -f $relay_dir/.gitignore && ! -L $relay_dir/.gitignore ]] && return 0
-  tmp=$(mktemp "$relay_dir/.gitignore-XXXXXX") || return 0
+  tmp=$(mktemp "$relay_dir/.gitignore-XXXXXX") || die "cannot write $relay_dir/.gitignore"
   echo '*' >>"$tmp"
-  mv -fT "$tmp" "$relay_dir/.gitignore" || rm -f "$tmp"
+  mv -fT "$tmp" "$relay_dir/.gitignore" || { rm -f "$tmp"; die "cannot write $relay_dir/.gitignore"; }
+}
+
+# Succeeds only if git ignores FILE, or DIR is not in a git work tree. The
+# handoff is checked this way while still empty, so a transcript is never
+# written where a normal commit could pick it up.
+git_ignores() {
+  local dir=$1 file=$2
+  command -v git >/dev/null 2>&1 || return 0
+  rgit version >/dev/null 2>&1 || die "git 2.40 or newer is required"
+  rgit -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  rgit -C "$dir" check-ignore -q -- "$file" 2>/dev/null
 }
 
 # Prints $1/.relay after making sure it is a real directory (not a link) that
@@ -662,6 +675,8 @@ cmd_handoff() {
   # mktemp creates the file exclusively (O_EXCL) with mode 0600 before any
   # transcript data is written to it.
   file=$(mktemp --suffix=.md "$relay_dir/handoff-$stamp-XXXXXX") || die "cannot create the handoff in $relay_dir"
+  git_ignores "$dir" "$file" ||
+    { rm -f "$file"; die "git would not ignore $file, so no handoff was written; check the ignore rules for .relay"; }
 
   {
     echo "# Handoff: $from_name → $to_name"
@@ -722,6 +737,11 @@ cmd_handoff() {
   link=$(mktemp -u "$relay_dir/.handoff-link-XXXXXX")
   ln -s "$(basename "$file")" "$link" && mv -fT "$link" "$relay_dir/handoff.md" ||
     { rm -f "$link"; die "cannot update $relay_dir/handoff.md"; }
+  # Each handoff holds a transcript, so only the newest few are kept.
+  find "$relay_dir" -maxdepth 1 -type f -name 'handoff-*.md' -printf '%f\n' 2>/dev/null |
+    sort -r | tail -n +$((MAX_HANDOFFS + 1)) | while IFS= read -r old; do
+      [[ $old == "$(basename "$file")" ]] || rm -f -- "$relay_dir/$old"
+    done
 
   local prompt="Read .relay/handoff.md in this directory and continue the task it describes. Agent Relay wrote it because $from_name, the agent that started this task, is near its usage limit."
 
@@ -861,6 +881,7 @@ mock_agent() {
   echo
   local relay_dir target
   relay_dir=$(private_relay_dir "$dir") || exit 1
+  ignore_relay_dir "$relay_dir"
   # handoff.md is a link Relay made to a handoff file next to it; anything
   # else is not shown.
   target=$(readlink "$relay_dir/handoff.md" 2>/dev/null || true)

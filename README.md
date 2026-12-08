@@ -17,7 +17,9 @@ agent starts with a written handoff, so you don't have to explain the work again
 
 Secrets that look like API keys or tokens are redacted on a best-effort basis.
 `.relay/` is a private folder (`0700`) holding the handoff (`0600`) and a
-`.gitignore` that keeps it out of git.
+`.gitignore` that keeps it out of git. Relay checks that git really ignores the
+new file before writing anything into it, and stops otherwise. Only the 10 most
+recent handoffs are kept.
 
 Sessions are read for **Claude Code** (`~/.claude/projects/`), **opencode**
 (`~/.local/share/opencode/opencode.db`, opened read-only) and **pi**

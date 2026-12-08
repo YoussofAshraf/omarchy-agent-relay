@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.youssofashraf.agent-relay",
   "name": "Agent Relay",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "author": "YoussofAshraf",
   "license": "MIT",
   "description": "When your coding agent nears its usage limit, hands the task to another agent with a written handoff so it carries on where the first one stopped.",
