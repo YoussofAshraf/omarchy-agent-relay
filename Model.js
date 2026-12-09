@@ -16,6 +16,18 @@ function text(v, max) {
 function validId(v) { return typeof v === "string" && ID_RE.test(v) }
 function validMemory(v) { return typeof v === "string" && MEMORY_RE.test(v) }
 
+function cleanDir(v, home) {
+  var s = text(v, 400)
+  if (s === "") return ""
+  if (typeof home === "string" && home.indexOf("/") === 0) {
+    var h = home.replace(/\/+$/, "")
+    if (s === "~") s = h
+    else if (s.indexOf("~/") === 0) s = h + s.slice(1)
+  }
+  if (s.indexOf("/") !== 0 || /(?:^|\/)\.\.?(?:\/|$)/.test(s)) return ""
+  return s.length > 1 ? s.replace(/\/+$/, "") : s
+}
+
 // A handoff file Relay wrote: an absolute path ending in .relay/handoff-*.md,
 // with no "." or ".." segments.
 var HANDOFF_RE = /^\/(?:[^\/\0]+\/)*\.relay\/handoff-[A-Za-z0-9-]+\.md$/
@@ -62,10 +74,14 @@ function parseStatus(raw) {
   }
   var current = validId(s.current) ? s.current : ""
   var next = validId(s.next) ? s.next : ""
+  var activeDir = cleanDir(s.activeDir)
+  var activeSession = activeDir !== "" ? text(s.activeSession, 500) : ""
   return {
     mode: s.mode === "mock" ? "mock" : "real",
     threshold: pct(s.threshold) || 90,
     current: current,
+    activeDir: activeDir,
+    activeSession: activeSession,
     next: next,
     alert: s.alert === true && current !== "",
     agents: agents,
@@ -96,12 +112,27 @@ function targets(status) {
 // doesn't notify again; dropping back under it and crossing again does.
 function alertKey(status) {
   if (!status || !status.alert) return ""
-  return status.mode + ":" + status.current
+  return status.mode + ":" + status.current + ":" + (status.activeDir || "")
 }
 
 function shouldNotify(status, lastKey) {
   var key = alertKey(status)
   return key !== "" && key !== lastKey
+}
+
+// Automatic handoff without confirmation is only allowed when an active
+// project is bound and either mock mode is active or the project is explicitly
+// listed in approvedDirs (exact match after normalization).
+function canAutoHandoff(status, approvedDirs, home) {
+  if (!status || !status.alert || !status.next || !status.activeDir) return false
+  if (status.mode === "mock") return true
+  if (!Array.isArray(approvedDirs)) return false
+  var h = cleanDir(home)
+  for (var i = 0; i < approvedDirs.length; i++) {
+    var d = cleanDir(approvedDirs[i], h)
+    if (d !== "" && d === status.activeDir) return true
+  }
+  return false
 }
 
 // "2026-12-08T17:22:06+00:00" → minutes until then (0 when past or unknown).

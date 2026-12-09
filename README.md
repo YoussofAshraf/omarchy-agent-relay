@@ -7,8 +7,10 @@ the bar icon turns red, and you can hand the task to another agent. The next
 agent starts with a written handoff, so you don't have to explain the work again.
 
 The active agent is the one you used most recently in the last two hours: the
-newest Claude Code, opencode or pi session, or the agent the last handoff went
-to. With no recent activity it is Omarchy's default agent.
+newest eligible Claude Code, opencode or pi session (bound to its project
+directory and session), or the agent and project directory the last handoff
+went to. With no recent activity it is Omarchy's default agent with no project
+bound, so a handoff must specify `--dir`.
 
 ## What a handoff contains
 
@@ -82,7 +84,8 @@ files stay in the project folders where they were written. Delete a project's
 | `threshold` | `90`. Percent of the agent's highest limit |
 | `order` | `"claude codex opencode pi"`. Agents to prefer as the next one |
 | `refreshSec` | `30` |
-| `autoHandoff` | `false`. Hand off by itself instead of only notifying |
+| `autoHandoff` | `false`. Hand off automatically for projects listed in `autoHandoffDirs` instead of notifying; unlisted projects still ask for confirmation with the project path |
+| `autoHandoffDirs` | `[]`. Project directories explicitly approved for `autoHandoff` (exact paths; `"~/"` allowed) |
 | `via` | `"t3"`. `"t3"`, `"desktop"` or `"terminal"` |
 | `memory` | `""` (off). Optional MCP memory server name (e.g. `"cachly"`) to reference in handoffs so the next agent also loads prior session lessons |
 | `handoffMaxAgeDays` | `0` (off). Optional age limit in days (`1`–`3650`) for Relay handoffs, in addition to the 10-handoff cap |

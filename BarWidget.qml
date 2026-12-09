@@ -25,7 +25,10 @@ import "Model.js" as Model
 //   order ("claude codex opencode pi")  agents to prefer as the next one
 //   refreshSec (30)    how often to re-read usage
 //   autoHandoff (false) hand off by itself when the threshold is crossed,
-//                      instead of only notifying
+//                      instead of only notifying (only for projects listed in
+//                      autoHandoffDirs; other projects still ask via notification)
+//   autoHandoffDirs ([]) project directories explicitly approved for automatic
+//                      handoff without confirmation (exact paths; "~/" allowed)
 //   via ("t3")         where the next agent opens: "t3" (T3 Code), "desktop"
 //                      (the agent's desktop app) or "terminal" (its CLI). Each
 //                      falls back to the ones after it, ending at the terminal.
@@ -58,6 +61,11 @@ Panel {
     return isFinite(n) ? Math.max(5, Math.min(600, n)) : 30
   }
   readonly property bool autoHandoff: setting("autoHandoff", false) === true
+  readonly property var autoHandoffDirs: {
+    var v = setting("autoHandoffDirs", [])
+    return Array.isArray(v) ? v : []
+  }
+  readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property string via: {
     var v = String(setting("via", "t3"))
     return ["t3", "desktop", "terminal"].indexOf(v) >= 0 ? v : "t3"
@@ -98,6 +106,11 @@ Panel {
     return args
   }
 
+  function displayDir(path) {
+    if (!path) return ""
+    return homeDir !== "" && path.indexOf(homeDir) === 0 ? "~" + path.slice(homeDir.length) : path
+  }
+
   function agentName(id) {
     var a = Model.find(status, id)
     return a ? a.name : id
@@ -125,7 +138,7 @@ Panel {
     } else if (Model.shouldNotify(s, lastAlertKey)) {
       lastAlertKey = Model.alertKey(s)
       if (actsHere) {
-        if (autoHandoff && s.next !== "") handoff(s.next)
+        if (autoHandoff && Model.canAutoHandoff(s, autoHandoffDirs, homeDir)) handoff(s.next)
         else notifyAlert(s)
       }
     }
@@ -139,14 +152,20 @@ Panel {
       Quickshell.execDetached(args.concat([strings.t("notify.none")]))
       return
     }
+    if (s.activeDir === "") {
+      Quickshell.execDetached(args.concat([strings.t("notify.noProject")]))
+      return
+    }
     // Action words are fixed literals; dynamic args go after --with.
     var action = ["--action", strings.t("action.handoffShort"), cli]
     if (mock) action.push("--mock")
     action = action.concat(["--threshold", String(threshold), "--via", via])
     if (handoffMaxAgeDays > 0) action = action.concat(["--max-age", String(handoffMaxAgeDays)])
-    action = action.concat(["handoff", "--with", "--from", s.current, "--to", s.next])
+    action = action.concat(["handoff", "--with", "--from", s.current, "--to", s.next, "--dir", s.activeDir])
+    if (s.activeSession !== "") action = action.concat(["--session", s.activeSession])
     if (memory !== "") action = action.concat(["--memory", memory])
-    Quickshell.execDetached(args.concat([strings.t("notify.body").arg(agentName(s.next))]).concat(action))
+    var body = strings.t("notify.body").arg(displayDir(s.activeDir)).arg(agentName(s.next))
+    Quickshell.execDetached(args.concat([body]).concat(action))
   }
 
   Process {
@@ -171,9 +190,16 @@ Panel {
 
   function handoff(to) {
     if (busy || !status || status.current === "" || !Model.validId(to)) return
+    if (status.activeDir === "") {
+      messageIsError = true
+      message = strings.t("error.noProject")
+      return
+    }
     pendingTarget = to
     message = ""
-    handoffProc.command = baseArgs().concat(["handoff", "--from", status.current, "--to", to])
+    var cmd = baseArgs().concat(["handoff", "--from", status.current, "--to", to, "--dir", status.activeDir])
+    if (status.activeSession !== "") cmd = cmd.concat(["--session", status.activeSession])
+    handoffProc.command = cmd
     handoffProc.running = true
   }
 
@@ -302,6 +328,17 @@ Panel {
                   .arg(Commons.I18n.formatNumber(root.threshold))
               : strings.t("summary.loading")
           }
+
+          PlainText {
+            visible: root.status !== null
+            width: parent.width
+            elide: Text.ElideMiddle
+            opacity: 0.65
+            font.pixelSize: Style.font.caption
+            text: root.status && root.status.activeDir !== ""
+              ? strings.t("project.active").arg(root.displayDir(root.status.activeDir))
+              : strings.t("project.none")
+          }
         }
 
         // ---------- Alert ----------
@@ -333,7 +370,7 @@ Panel {
             }
 
             Button {
-              visible: root.status !== null && root.status.next !== ""
+              visible: root.status !== null && root.status.next !== "" && root.status.activeDir !== ""
               iconText: "\u{f04e1}"
               text: root.busy ? strings.t("action.working")
                 : strings.t("action.handoff").arg(root.agentName(root.status ? root.status.next : ""))
@@ -390,7 +427,7 @@ Panel {
 
                 Button {
                   id: rowButton
-                  visible: agentRow.canTake && root.status && root.status.current !== ""
+                  visible: agentRow.canTake && root.status && root.status.current !== "" && root.status.activeDir !== ""
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
                   text: strings.t("action.handoffShort")

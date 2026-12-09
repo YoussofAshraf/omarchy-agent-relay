@@ -333,22 +333,38 @@ real() {
     AGENT_RELAY_T3_SETTINGS="$FIX/t3-settings.json" "$CLI" "$@"
 }
 
-# The active agent: newest activity in the last two hours, else the default.
-ACT="$FIX/active"; mkdir -p "$ACT/claude/projects/-p" "$ACT/state"; echo opencode >"$ACT/default"
-active() {
+# The active agent: newest eligible activity in the last two hours (bound to its
+# project directory and session), else the default with no project bound.
+ACT="$FIX/active"; mkdir -p "$ACT/claude/projects/-p" "$ACT/state" "$ACT/proj-a" "$ACT/proj-b" "$ACT/private"
+ACT_A=$(cd "$ACT/proj-a" && pwd -P) ACT_B=$(cd "$ACT/proj-b" && pwd -P) ACT_PRIV=$(cd "$ACT/private" && pwd -P)
+echo opencode >"$ACT/default"
+act_cmd() {
   PATH="$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$ACT/default" \
     CLAUDE_CONFIG_DIR="$ACT/claude" AGENT_RELAY_OPENCODE_DB="$ACT/none.db" AGENT_RELAY_PI_SESSIONS="$ACT/none" \
-    AGENT_RELAY_STATE="$ACT/state" "$CLI" status --json | jq -r .current
+    AGENT_RELAY_STATE="$ACT/state" "$CLI" "$@"
 }
-check "active: no recent session means the default agent" '[[ $(active) == opencode ]]'
+active() { act_cmd status --json | jq -r .current; }
+check "active: no recent session means the default agent" '[[ $(active) == opencode && -z $(act_cmd status --json | jq -r .activeDir) ]]'
 echo '{}' >"$ACT/claude/projects/-p/s.jsonl"
-check "active: the agent with a recent session wins over the default" '[[ $(active) == claude ]]'
+check "active: a session with no valid cwd does not count" '[[ $(active) == opencode ]]'
+jq -nc --arg cwd "$ACT_A" '{type: "user", cwd: $cwd, message: {role: "user", content: "PROJ-A-MARK"}}' >"$ACT/claude/projects/-p/s.jsonl"
+check "active: recent session binds agent, project and session" 'st=$(act_cmd status --json) && [[ $(jq -r .current <<<"$st") == claude && $(jq -r .activeDir <<<"$st") == "$ACT_A" && $(jq -r .activeSession <<<"$st") == "$ACT/claude/projects/-p/s.jsonl" ]]'
 touch -d "3 hours ago" "$ACT/claude/projects/-p/s.jsonl"
-check "active: a session older than two hours does not count" '[[ $(active) == opencode ]]'
+check "active: a session older than two hours does not count" '[[ $(active) == opencode && -z $(act_cmd status --json | jq -r .activeDir) ]]'
+check "active: default fallback without bound project refuses handoff without --dir" '! act_cmd handoff --no-launch --from claude --to opencode 2>/dev/null'
 touch -d "10 minutes ago" "$ACT/claude/projects/-p/s.jsonl"
-jq -nc --arg at "$(date -u -d "1 minute ago" +%Y-%m-%dT%H:%M:%SZ)" '{at: $at, from: "claude", to: "agy"}' >"$ACT/state/handoffs.jsonl"
+jq -nc --arg at "$(date -u -d "1 minute ago" +%Y-%m-%dT%H:%M:%SZ)" --arg dir "$ACT_B" '{at: $at, from: "claude", to: "agy", dir: $dir}' >"$ACT/state/handoffs.jsonl"
 echo 'not json' >>"$ACT/state/handoffs.jsonl"
-check "active: a newer handoff makes its target active" '[[ $(active) == agy ]]'
+check "active: a newer handoff binds its target agent and project" 'st=$(act_cmd status --json) && [[ $(jq -r .current <<<"$st") == agy && $(jq -r .activeDir <<<"$st") == "$ACT_B" && -z $(jq -r .activeSession <<<"$st") ]]'
+# Explicit --session binding: accepts matching session, rejects other projects or paths outside session store.
+jq -nc --arg cwd "$ACT_PRIV" '{type: "user", cwd: $cwd, message: {role: "user", content: "PRIVATE-PROJ-MARK"}}' >"$ACT/claude/projects/-p/priv.jsonl"
+check "session: bound --dir and --session uses that exact session" 'act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/claude/projects/-p/s.jsonl" >/dev/null 2>&1 && grep -q PROJ-A-MARK "$ACT_A/.relay/handoff.md" && ! grep -q PRIVATE-PROJ-MARK "$ACT_A/.relay/handoff.md"'
+check "session: rejects a session belonging to another project" '! act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/claude/projects/-p/priv.jsonl" 2>/dev/null'
+check "session: requires --dir" '! act_cmd handoff --no-launch --from claude --to opencode --session "$ACT/claude/projects/-p/s.jsonl" 2>/dev/null'
+cp "$ACT/claude/projects/-p/s.jsonl" "$ACT/outside.jsonl"
+check "session: rejects a file outside the agent session root" '! act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/outside.jsonl" 2>/dev/null'
+ln -s "$ACT/claude/projects/-p/s.jsonl" "$ACT/claude/projects/-p/link.jsonl"
+check "session: rejects a symlinked session file" '! act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/claude/projects/-p/link.jsonl" 2>/dev/null'
 # Waits for a stub to be called, since launches run in the background.
 called() { local i; for i in $(seq 40); do [[ -s $CALLS/$1 ]] && return 0; sleep 0.05; done; return 1; }
 # Waits a moment, then makes sure a stub was never called.

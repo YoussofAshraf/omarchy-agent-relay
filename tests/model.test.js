@@ -2,10 +2,10 @@
 const fs = require("fs")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
+new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,cleanDir,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,durationParts})")(M)
 
 const ok = {
-  mode: "mock", threshold: 90, current: "mock-alpha", next: "mock-beta", alert: true,
+  mode: "mock", threshold: 90, current: "mock-alpha", activeDir: "/tmp/r", activeSession: "/tmp/s.jsonl", next: "mock-beta", alert: true,
   agents: [
     { id: "mock-alpha", name: "Mock Alpha", installed: true, hasLimits: true, percent: 95, window: "Session (5-hour)", over: true },
     { id: "mock-beta", name: "Mock Beta", installed: true, hasLimits: true, percent: 10, window: "Session (5-hour)", over: false },
@@ -47,7 +47,24 @@ const cases = [
     "/p/.relay/handoff-1.md.desktop", "/p/.relay/handoff.md", "", null].every(p => M.isHandoffPath(p) === false)],
   ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0],
   ["accepts valid memory names", ["cachly", "mem0", "my_mem-1.0"].every(v => M.validMemory(v) === true)],
-  ["rejects invalid memory names", ["", "-flag", "a b", "../x", "a".repeat(41), null].every(v => M.validMemory(v) === false)]
+  ["rejects invalid memory names", ["", "-flag", "a b", "../x", "a".repeat(41), null].every(v => M.validMemory(v) === false)],
+  ["parses bound activeDir and activeSession", s.activeDir === "/tmp/r" && s.activeSession === "/tmp/s.jsonl"],
+  ["drops traversal activeDir and its session", (() => {
+    const bad = M.parseStatus(JSON.stringify(Object.assign({}, ok, { activeDir: "/tmp/../etc", activeSession: "/tmp/s.jsonl" })))
+    return bad.activeDir === "" && bad.activeSession === ""
+  })()],
+  ["a different project notifies again", M.shouldNotify(Object.assign({}, s, { activeDir: "/tmp/other" }), M.alertKey(s)) === true],
+  ["autoHandoff requires an approved project in real mode", (() => {
+    const r = M.parseStatus(JSON.stringify(Object.assign({}, ok, { mode: "real", activeDir: "/home/u/work-private" })))
+    return M.canAutoHandoff(r, [], "/home/u") === false
+      && M.canAutoHandoff(r, ["~/work"], "/home/u") === false
+      && M.canAutoHandoff(r, ["~/work-private"], "/home/u") === true
+      && M.canAutoHandoff(r, ["/home/u/work-private/"], "/home/u") === true
+  })()],
+  ["autoHandoff refuses when no project is bound", (() => {
+    const r = M.parseStatus(JSON.stringify(Object.assign({}, ok, { mode: "real", activeDir: "" })))
+    return M.canAutoHandoff(r, ["/home/u/work"], "/home/u") === false
+  })()]
 ]
 
 let failed = 0
