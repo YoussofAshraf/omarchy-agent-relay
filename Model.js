@@ -6,6 +6,7 @@
 // run it under node.
 
 var ID_RE = /^[a-z][a-z0-9-]{0,31}$/
+var MEMORY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/
 
 function text(v, max) {
   if (typeof v !== "string") return ""
@@ -13,6 +14,7 @@ function text(v, max) {
 }
 
 function validId(v) { return typeof v === "string" && ID_RE.test(v) }
+function validMemory(v) { return typeof v === "string" && MEMORY_RE.test(v) }
 
 // A handoff file Relay wrote: an absolute path ending in .relay/handoff-*.md,
 // with no "." or ".." segments.

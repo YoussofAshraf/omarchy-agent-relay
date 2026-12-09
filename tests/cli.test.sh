@@ -396,6 +396,47 @@ check "--no-launch opens nothing" 'fresh; real handoff --no-launch --from openco
 
 check "claude: handoff omits a colliding transcript" 'fresh; CLAUDE_CONFIG_DIR="$FIX/claude" real handoff --no-launch --from claude --to opencode --dir "$CL1" >/dev/null 2>&1 && ! grep -q COLLIDING-PROJECT-MARK "$CL1/.relay/handoff.md" && grep -q "No claude session" "$CL1/.relay/handoff.md"'
 
+# ---------- Optional MCP memory hint (--memory) ----------
+
+MEMDIR="$FIX/memdir"; mkdir -p "$MEMDIR"
+relay handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" >/dev/null 2>&1
+check "memory: off by default" '! grep -q "MCP server" "$MEMDIR/.relay/handoff.md"'
+relay --memory cachly handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" >/dev/null 2>&1
+check "memory: cachly adds session_start guidance" 'grep -q "cachly" "$MEMDIR/.relay/handoff.md" && grep -q "session_start" "$MEMDIR/.relay/handoff.md"'
+relay handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" --memory mem0 >/dev/null 2>&1
+check "memory: generic MCP name works on handoff" 'grep -q "mem0" "$MEMDIR/.relay/handoff.md" && ! grep -q "session_start" "$MEMDIR/.relay/handoff.md"'
+check "memory: rejects unsafe names" '! "$CLI" --memory "../evil" status && ! "$CLI" --memory "a b" status && ! "$CLI" --memory "-flag" status'
+fresh
+real --memory cachly handoff --from opencode --to claude --dir "$PROJ" >/dev/null 2>&1
+check "memory: launch prompt mentions cachly session_start" 'called t3 && grep -q "session_start on the cachly MCP server" "$CALLS/t3"'
+
+# ---------- Optional age pruning (--max-age) and manual clean ----------
+
+CLEAN="$FIX/clean"; mkdir -p "$CLEAN/.relay"; chmod 700 "$CLEAN/.relay"
+echo theirs >"$CLEAN/.relay/handoff-20200101-000001-aaaaaa.md"
+touch -d "30 days ago" "$CLEAN/.relay/handoff-20200101-000001-aaaaaa.md"
+echo keep >"$CLEAN/.relay/notes.txt"
+c_old=$(relay handoff --no-launch --from codex --to mock-beta --dir "$CLEAN" 2>/dev/null)
+c_swap=$(relay handoff --no-launch --from codex --to mock-beta --dir "$CLEAN" 2>/dev/null)
+c_new=$(relay handoff --no-launch --from codex --to mock-beta --dir "$CLEAN" 2>/dev/null)
+cp "$c_swap" "$CLEAN/swap.tmp" && mv -f "$CLEAN/swap.tmp" "$c_swap"
+touch -d "10 days ago" "$c_old" "$c_swap"
+touch -d "2 days ago" "$c_new"
+c_latest=$(relay --max-age 7 handoff --no-launch --from codex --to mock-beta --dir "$CLEAN" 2>/dev/null)
+check "max-age: prunes old Relay handoff and keeps recent + non-Relay" '[[ ! -e $c_old && -f $c_new && -f $c_latest && -f $c_swap && -f $CLEAN/.relay/handoff-20200101-000001-aaaaaa.md && -f $CLEAN/.relay/notes.txt ]]'
+check "max-age: rejects invalid values" '! "$CLI" --max-age -1 status && ! "$CLI" --max-age 9999 status && ! "$CLI" --max-age abc status'
+
+touch -d "10 days ago" "$c_new"
+check "clean --older-than removes only old Relay handoffs" 'out=$(relay clean --dir "$CLEAN" --older-than 7) && [[ $out == "Removed 1 handoff." && ! -e $c_new && -f $c_latest && -L $CLEAN/.relay/handoff.md && -f $c_swap ]]'
+check "clean removes remaining Relay handoffs and dangling link" 'out=$(relay clean --dir "$CLEAN") && [[ $out == "Removed 1 handoff." && ! -e $c_latest && ! -L $CLEAN/.relay/handoff.md && -f $c_swap && -f $CLEAN/.relay/handoff-20200101-000001-aaaaaa.md && -f $CLEAN/.relay/notes.txt ]]'
+check "clean with nothing left reports nothing" '[[ $(relay clean --dir "$CLEAN") == "Nothing to clean." ]]'
+NOCLEAN="$FIX/noclean"; mkdir -p "$NOCLEAN"
+check "clean without .relay succeeds and creates nothing" '[[ $(relay clean --dir "$NOCLEAN") == "Nothing to clean." && ! -e $NOCLEAN/.relay ]]'
+ln -s "$VICTIM/keep.txt" "$CLEAN/.relay/handoff.md"
+check "clean leaves a planted handoff.md link alone" 'relay clean --dir "$CLEAN" >/dev/null && [[ -L $CLEAN/.relay/handoff.md && $(cat "$VICTIM/keep.txt") == keep ]]'
+SYMCLEAN="$FIX/symclean"; mkdir -p "$SYMCLEAN"; ln -s "$VICTIM" "$SYMCLEAN/.relay"
+check "clean refuses a .relay symlink" '! relay clean --dir "$SYMCLEAN" && [[ $(cat "$VICTIM/keep.txt") == keep ]]'
+
 "$CLI" mock clean >/dev/null
 check "clean removes mock state" '[[ ! -d $AGENT_RELAY_STATE/mock ]]'
 

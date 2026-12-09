@@ -23,8 +23,10 @@ Secrets that look like API keys or tokens are redacted on a best-effort basis.
 `.relay/` is a private folder (`0700`) holding the handoff (`0600`) and a
 `.gitignore` that keeps it out of git. Relay checks that git really ignores the
 new file before writing anything into it, and stops otherwise. Relay keeps the
-10 newest handoffs it wrote and deletes only older ones it wrote itself: files
-listed in its log that still have the same inode. Any other file in `.relay/`,
+10 newest handoffs it wrote (and optionally removes ones older than
+`handoffMaxAgeDays`) and deletes only files it wrote itself: files
+listed in its log that still have the same inode. You can also run
+`bin/agent-relay clean` once a task is done. Any other file in `.relay/`,
 including a `handoff-*.md` you put there or edited by replacing it, is left
 alone.
 
@@ -82,6 +84,8 @@ files stay in the project folders where they were written. Delete a project's
 | `refreshSec` | `30` |
 | `autoHandoff` | `false`. Hand off by itself instead of only notifying |
 | `via` | `"t3"`. `"t3"`, `"desktop"` or `"terminal"` |
+| `memory` | `""` (off). Optional MCP memory server name (e.g. `"cachly"`) to reference in handoffs so the next agent also loads prior session lessons |
+| `handoffMaxAgeDays` | `0` (off). Optional age limit in days (`1`–`3650`) for Relay handoffs, in addition to the 10-handoff cap |
 
 Change one with `omarchy bar set io.github.youssofashraf.agent-relay <setting> <value> --json`.
 
@@ -93,7 +97,10 @@ The plugin runs `bin/agent-relay`, which you can also use from a terminal:
 bin/agent-relay status                 # each agent's usage and the next one
 bin/agent-relay handoff --no-launch    # write the handoff only
 bin/agent-relay handoff --to pi        # hand off to a specific agent
+bin/agent-relay handoff --memory cachly # also ask the next agent to load cachly MCP lessons
 bin/agent-relay --via terminal handoff # skip T3 Code and the desktop app
+bin/agent-relay clean --dir .          # remove Relay handoffs once a task is done
+bin/agent-relay clean --dir . --older-than 7
 bin/agent-relay log                    # past handoffs
 bin/agent-relay transcript --from opencode --dir .
 ```

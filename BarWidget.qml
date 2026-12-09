@@ -29,6 +29,9 @@ import "Model.js" as Model
 //   via ("t3")         where the next agent opens: "t3" (T3 Code), "desktop"
 //                      (the agent's desktop app) or "terminal" (its CLI). Each
 //                      falls back to the ones after it, ending at the terminal.
+//   memory ("")        optional MCP memory server (e.g. "cachly") referenced in
+//                      the handoff so the next agent also loads prior lessons
+//   handoffMaxAgeDays (0) optional age limit in days for Relay handoffs (0 = off)
 Panel {
   id: root
   moduleName: "io.github.youssofashraf.agent-relay"
@@ -59,6 +62,14 @@ Panel {
     var v = String(setting("via", "t3"))
     return ["t3", "desktop", "terminal"].indexOf(v) >= 0 ? v : "t3"
   }
+  readonly property string memory: {
+    var v = String(setting("memory", "")).trim()
+    return Model.validMemory(v) ? v : ""
+  }
+  readonly property int handoffMaxAgeDays: {
+    var n = Math.round(Number(setting("handoffMaxAgeDays", 0)))
+    return isFinite(n) && n >= 0 && n <= 3650 ? n : 0
+  }
 
   property var status: null
   property string error: ""
@@ -81,7 +92,10 @@ Panel {
   function baseArgs() {
     var args = [cli]
     if (mock) args.push("--mock")
-    return args.concat(["--threshold", String(threshold), "--order", order, "--via", via])
+    args = args.concat(["--threshold", String(threshold), "--order", order, "--via", via])
+    if (memory !== "") args.push("--memory", memory)
+    if (handoffMaxAgeDays > 0) args.push("--max-age", String(handoffMaxAgeDays))
+    return args
   }
 
   function agentName(id) {
@@ -125,10 +139,13 @@ Panel {
       Quickshell.execDetached(args.concat([strings.t("notify.none")]))
       return
     }
-    // Action words are fixed literals; the agent ids go after --with.
+    // Action words are fixed literals; dynamic args go after --with.
     var action = ["--action", strings.t("action.handoffShort"), cli]
     if (mock) action.push("--mock")
-    action = action.concat(["--threshold", String(threshold), "--via", via, "handoff", "--with", "--from", s.current, "--to", s.next])
+    action = action.concat(["--threshold", String(threshold), "--via", via])
+    if (handoffMaxAgeDays > 0) action = action.concat(["--max-age", String(handoffMaxAgeDays)])
+    action = action.concat(["handoff", "--with", "--from", s.current, "--to", s.next])
+    if (memory !== "") action = action.concat(["--memory", memory])
     Quickshell.execDetached(args.concat([strings.t("notify.body").arg(agentName(s.next))]).concat(action))
   }
 

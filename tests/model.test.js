@@ -2,7 +2,7 @@
 const fs = require("fs")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
+new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,minutesUntil,durationParts})")(M)
 
 const ok = {
   mode: "mock", threshold: 90, current: "mock-alpha", next: "mock-beta", alert: true,
@@ -45,7 +45,9 @@ const cases = [
   ["opens a handoff file", M.isHandoffPath("/home/u/proj/.relay/handoff-20261208-101010-Ab12Cd.md") === true],
   ["does not open other paths", ["/etc/passwd", "relative/.relay/handoff-1.md", "/p/.relay/../x/.relay/handoff-1.md",
     "/p/.relay/handoff-1.md.desktop", "/p/.relay/handoff.md", "", null].every(p => M.isHandoffPath(p) === false)],
-  ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0]
+  ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0],
+  ["accepts valid memory names", ["cachly", "mem0", "my_mem-1.0"].every(v => M.validMemory(v) === true)],
+  ["rejects invalid memory names", ["", "-flag", "a b", "../x", "a".repeat(41), null].every(v => M.validMemory(v) === false)]
 ]
 
 let failed = 0
