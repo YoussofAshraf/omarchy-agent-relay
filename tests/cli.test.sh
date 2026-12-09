@@ -452,6 +452,7 @@ ln -s "$VICTIM/keep.txt" "$CLEAN/.relay/handoff.md"
 check "clean leaves a planted handoff.md link alone" 'relay clean --dir "$CLEAN" >/dev/null && [[ -L $CLEAN/.relay/handoff.md && $(cat "$VICTIM/keep.txt") == keep ]]'
 SYMCLEAN="$FIX/symclean"; mkdir -p "$SYMCLEAN"; ln -s "$VICTIM" "$SYMCLEAN/.relay"
 check "clean refuses a .relay symlink" '! relay clean --dir "$SYMCLEAN" && [[ $(cat "$VICTIM/keep.txt") == keep ]]'
+check "log --json returns newest handoffs as valid JSON" 'out=$(relay log --json 5) && jq -e "type == \"array\" and length >= 1 and (.[0].to | type) == \"string\"" <<<"$out"'
 
 "$CLI" mock clean >/dev/null
 check "clean removes mock state" '[[ ! -d $AGENT_RELAY_STATE/mock ]]'

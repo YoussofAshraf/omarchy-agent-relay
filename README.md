@@ -6,6 +6,11 @@ An Omarchy shell plugin. When the coding agent you use nears its usage limit,
 the bar icon turns red, and you can hand the task to another agent. The next
 agent starts with a written handoff, so you don't have to explain the work again.
 
+Click the bar icon for the quick popup, or right-click it (or click **Dashboard**
+in the popup) to open the responsive Hyprland dashboard window with live usage,
+bound project/session details, an optional handoff note, history, cleanup, and
+all settings.
+
 The active agent is the one you used most recently in the last two hours: the
 newest eligible Claude Code, opencode or pi session (bound to its project
 directory and session), or the agent and project directory the last handoff

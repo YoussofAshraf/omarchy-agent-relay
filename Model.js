@@ -58,7 +58,95 @@ function cleanAgent(a) {
 
 function cleanHandoff(h) {
   if (!h || typeof h !== "object" || !validId(h.from) || !validId(h.to)) return null
-  return { at: text(h.at, 40), from: h.from, to: h.to, dir: text(h.dir, 400), file: text(h.file, 500) }
+  var v = text(h.via, 20)
+  return {
+    at: text(h.at, 40),
+    from: h.from,
+    to: h.to,
+    dir: text(h.dir, 400),
+    file: text(h.file, 500),
+    via: ["t3", "desktop", "terminal", "none"].indexOf(v) >= 0 ? v : ""
+  }
+}
+
+function parseLog(raw) {
+  var list
+  try { list = JSON.parse(raw) } catch (e) { return [] }
+  if (!Array.isArray(list)) return []
+  var out = []
+  for (var i = 0; i < list.length && out.length < 30; i++) {
+    var h = cleanHandoff(list[i])
+    if (h) out.push(h)
+  }
+  return out
+}
+
+// Extracts and validates this plugin's settings from ~/.config/omarchy/shell.json.
+function parseWidgetSettings(raw, pluginId) {
+  var def = {
+    mock: false,
+    threshold: 90,
+    order: "claude codex opencode pi",
+    refreshSec: 30,
+    autoHandoff: false,
+    autoHandoffDirs: [],
+    via: "t3",
+    memory: "",
+    handoffMaxAgeDays: 0
+  }
+  if (typeof raw !== "string" || raw.trim() === "" || typeof pluginId !== "string" || pluginId === "") return def
+  var cfg
+  try { cfg = JSON.parse(raw) } catch (e) { return def }
+  var layout = cfg && cfg.bar && cfg.bar.layout
+  if (!layout || typeof layout !== "object") return def
+  var entry = null
+  var keys = Object.keys(layout)
+  for (var k = 0; k < keys.length && !entry; k++) {
+    var arr = layout[keys[k]]
+    if (!Array.isArray(arr)) continue
+    for (var i = 0; i < arr.length; i++) {
+      if (arr[i] && typeof arr[i] === "object" && arr[i].id === pluginId) {
+        entry = arr[i]
+        break
+      }
+    }
+  }
+  if (!entry) return def
+  var thr = Math.round(Number(entry.threshold))
+  var ref = Math.round(Number(entry.refreshSec))
+  var age = Math.round(Number(entry.handoffMaxAgeDays))
+  var ids = typeof entry.order === "string"
+    ? entry.order.split(/\s+/).filter(function(id) { return validId(id) })
+    : []
+  var dirs = []
+  if (Array.isArray(entry.autoHandoffDirs)) {
+    for (var j = 0; j < entry.autoHandoffDirs.length && dirs.length < 32; j++) {
+      var d = text(entry.autoHandoffDirs[j], 400)
+      if (d !== "" && (d.indexOf("/") === 0 || d.indexOf("~/") === 0 || d === "~") && !/(?:^|\/)\.\.?(?:\/|$)/.test(d)) {
+        dirs.push(d)
+      }
+    }
+  }
+  var via = String(entry.via || "t3")
+  var mem = typeof entry.memory === "string" ? entry.memory.trim() : ""
+  return {
+    mock: entry.mock === true,
+    threshold: isFinite(thr) && thr >= 1 && thr <= 100 ? thr : 90,
+    order: ids.length > 0 ? ids.slice(0, 16).join(" ") : def.order,
+    refreshSec: isFinite(ref) ? Math.max(5, Math.min(600, ref)) : 30,
+    autoHandoff: entry.autoHandoff === true,
+    autoHandoffDirs: dirs,
+    via: ["t3", "desktop", "terminal"].indexOf(via) >= 0 ? via : "t3",
+    memory: validMemory(mem) ? mem : "",
+    handoffMaxAgeDays: isFinite(age) && age >= 0 && age <= 3650 ? age : 0
+  }
+}
+
+// Minutes elapsed since an ISO timestamp (0 if invalid or future).
+function minutesSince(iso, now) {
+  var t = Date.parse(iso)
+  if (!isFinite(t)) return 0
+  return Math.max(0, Math.round((now - t) / 60000))
 }
 
 // The status object, or null when the output isn't a status this widget

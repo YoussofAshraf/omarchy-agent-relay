@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="1.0.7"
+VERSION="1.1.0"
 STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
 MOCK_ROOT="$STATE/mock"
 REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
@@ -45,7 +45,7 @@ Commands:
   clean [--dir DIR] [--older-than DAYS]
                                   Remove handoffs Relay wrote in DIR (or older
                                   than DAYS); leaves all other files untouched
-  log [N]                         The last N handoffs (default 10)
+  log [--json] [N]                The last N handoffs (default 10)
   transcript [--from ID] [--dir DIR]
                                   Show what a handoff would take from the
                                   agent's latest session (claude, opencode, pi)
@@ -1126,10 +1126,22 @@ cmd_clean() {
 }
 
 cmd_log() {
-  local n=${1:-10} log="$STATE/$($mock && echo mock/)handoffs.jsonl"
-  [[ $n =~ ^[0-9]+$ ]] || die "log count must be a number"
+  local json=false n=10 log="$STATE/$($mock && echo mock/)handoffs.jsonl"
+  while (($#)); do
+    case "$1" in
+    --json) json=true; shift ;;
+    *) n=$1; shift ;;
+    esac
+  done
+  [[ $n =~ ^[0-9]{1,3}$ ]] && ((10#$n <= 200)) || die "log count must be 0-200"
+  n=$((10#$n))
+  if $json; then
+    if [[ ! -f $log || $n -eq 0 ]]; then echo "[]"; return; fi
+    tail -n "$n" "$log" | jq -scR 'split("\n") | map(fromjson? | objects) | reverse' 2>/dev/null || echo "[]"
+    return
+  fi
   [[ -f $log ]] || { echo "No handoffs yet."; return; }
-  tail -n "$n" "$log" | jq -r '"\(.at)  \(.from) → \(.to)  \(.dir)"'
+  tail -n "$n" "$log" | jq -rR 'fromjson? | objects | "\(.at)  \(.from) → \(.to)  \(.dir)"'
 }
 
 # ---------- Mock mode ----------

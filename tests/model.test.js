@@ -2,7 +2,7 @@
 const fs = require("fs")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,cleanDir,isHandoffPath,pct,parseStatus,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,durationParts})")(M)
+new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,cleanDir,isHandoffPath,pct,parseStatus,parseLog,parseWidgetSettings,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,minutesSince,durationParts})")(M)
 
 const ok = {
   mode: "mock", threshold: 90, current: "mock-alpha", activeDir: "/tmp/r", activeSession: "/tmp/s.jsonl", next: "mock-beta", alert: true,
@@ -64,7 +64,28 @@ const cases = [
   ["autoHandoff refuses when no project is bound", (() => {
     const r = M.parseStatus(JSON.stringify(Object.assign({}, ok, { mode: "real", activeDir: "" })))
     return M.canAutoHandoff(r, ["/home/u/work"], "/home/u") === false
-  })()]
+  })()],
+  ["parses handoff log JSON and skips invalid rows", (() => {
+    const rows = M.parseLog(JSON.stringify([
+      { at: "2026-12-08T14:22:06Z", from: "claude", to: "opencode", dir: "/tmp/p", file: "/tmp/p/.relay/handoff-1.md", via: "t3" },
+      { at: "x", from: "../bad", to: "opencode" },
+      "junk"
+    ]))
+    return rows.length === 1 && rows[0].via === "t3" && rows[0].from === "claude"
+  })()],
+  ["parses widget settings from shell.json", (() => {
+    const raw = JSON.stringify({
+      bar: { layout: { right: [
+        { id: "other" },
+        { id: "usv.agent-relay", threshold: 85, via: "desktop", memory: "cachly", handoffMaxAgeDays: 7, autoHandoff: true, autoHandoffDirs: ["~/work", "/bad/../x"], mock: true }
+      ] } }
+    })
+    const c = M.parseWidgetSettings(raw, "usv.agent-relay")
+    return c.threshold === 85 && c.via === "desktop" && c.memory === "cachly"
+      && c.handoffMaxAgeDays === 7 && c.autoHandoff === true
+      && c.autoHandoffDirs.length === 1 && c.autoHandoffDirs[0] === "~/work" && c.mock === true
+  })()],
+  ["minutesSince computes elapsed minutes", M.minutesSince("2026-12-08T15:00:00Z", Date.parse("2026-12-08T15:45:00Z")) === 45]
 ]
 
 let failed = 0

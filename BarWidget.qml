@@ -235,6 +235,16 @@ Panel {
     if (Model.isHandoffPath(path)) Quickshell.execDetached(["xdg-open", path])
   }
 
+  function openDashboard(tab) {
+    close()
+    var payload = tab ? JSON.stringify({ tab: tab }) : "{}"
+    if (bar && bar.shell && typeof bar.shell.summon === "function") {
+      bar.shell.summon(moduleName, payload)
+    } else {
+      Quickshell.execDetached(["omarchy-shell", "shell", "toggle", moduleName, payload])
+    }
+  }
+
   onOpenedChanged: if (opened) { now = Date.now(); message = ""; refresh() }
 
   ShellIpc {
@@ -243,6 +253,7 @@ Panel {
     function open(): void { root.open() }
     function close(): void { root.close() }
     function toggle(): void { root.toggle() }
+    function dashboard(): void { root.openDashboard("") }
     function refresh(): void { root.refresh() }
     // Hand off now, to the suggested agent or to the one named.
     function handoff(to: string): void { root.handoff(to !== "" ? to : (root.status ? root.status.next : "")) }
@@ -269,7 +280,10 @@ Panel {
       ? strings.t("tooltip.agent").arg(root.currentAgent.name)
           .arg(root.currentAgent.hasLimits ? Commons.I18n.formatNumber(root.currentAgent.percent) + "%" : strings.t("agent.noLimits"))
       : strings.t("tooltip")
-    onPressed: function(b) { root.toggle() }
+    onPressed: function(b) {
+      if (b === Qt.RightButton || b === Qt.MiddleButton) root.openDashboard("")
+      else root.toggle()
+    }
   }
 
   // ---------- Panel ----------
@@ -597,11 +611,28 @@ Panel {
           }
         }
 
-        Row {
-          anchors.right: parent.right
-          spacing: Style.space(4)
+        Item {
+          width: parent.width
+          height: Math.max(dashButton.implicitHeight, refreshButton.implicitHeight)
+
+          Button {
+            id: dashButton
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            iconText: "\u{f056e}"
+            text: strings.t("action.dashboard")
+            fontSize: Style.font.caption
+            verticalPadding: Style.space(2)
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+            bordered: true
+            onClicked: root.openDashboard("")
+          }
 
           PanelActionButton {
+            id: refreshButton
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
             iconText: "\u{f0450}"
             foreground: root.bar.foreground
             fontFamily: root.bar.fontFamily
