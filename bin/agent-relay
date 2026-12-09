@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="1.1.0"
+VERSION="1.1.1"
 STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
 MOCK_ROOT="$STATE/mock"
 REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
@@ -39,10 +39,10 @@ Usage: agent-relay [--mock] [--threshold N] [--order "a b c"] [--via WHERE] [--m
 Commands:
   status [--json]                 Each agent's usage and the suggested next agent
   pick [--from ID]                Print the agent a handoff would go to
-  handoff [--from ID] [--to ID] [--dir DIR] [--session REF] [--note TEXT] [--memory NAME] [--no-launch]
+  handoff [--from ID] [--to ID] [--context HANDLE | --dir DIR [--session REF]] [--note TEXT | --note-stdin] [--memory NAME] [--no-launch]
                                   Write .relay/handoff.md in DIR and open the
                                   next agent on it
-  clean [--dir DIR] [--older-than DAYS]
+  clean [--context HANDLE | --dir DIR | --dir-stdin] [--older-than DAYS]
                                   Remove handoffs Relay wrote in DIR (or older
                                   than DAYS); leaves all other files untouched
   log [--json] [N]                The last N handoffs (default 10)
@@ -92,6 +92,89 @@ record_id() { [[ $1 == cursor-agent ]] && echo cursor || echo "$1"; }
 
 valid_id() { [[ $1 =~ ^[a-z][a-z0-9-]{0,31}$ ]]; }
 valid_memory() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; }
+valid_context_id() { [[ $1 =~ ^[0-9a-f]{24}$ ]]; }
+
+# Private directory for opaque context handles (0700 dir, 0600 files) so the
+# bar widget, dashboard, and notification actions never put private project
+# paths or session references in process arguments.
+private_contexts_dir() {
+  local base="$STATE"
+  $mock && base="$MOCK_ROOT"
+  mkdir -p "$base" || return 1
+  local d="$base/contexts"
+  if [[ -L $d ]]; then
+    return 1
+  elif [[ -e $d ]]; then
+    [[ -d $d && -O $d ]] || return 1
+  else
+    mkdir -m 700 "$d" || return 1
+  fi
+  (cd "$d" && [[ $(pwd -P) == "$(cd "$base" && pwd -P)/contexts" && -O . && ! -L $d ]] && chmod 700 .) || return 1
+  (cd "$d" && pwd -P)
+}
+
+context_salt() {
+  local ctx_dir=$1 salt_file="$1/.salt" salt=""
+  if [[ -f $salt_file && ! -L $salt_file && -O $salt_file ]]; then
+    salt=$(head -c 64 <"$salt_file" 2>/dev/null || true)
+    salt=${salt//[$'\n\r ']/}
+    if [[ $salt =~ ^[0-9a-f]{32,64}$ ]]; then
+      printf '%s\n' "$salt"
+      return 0
+    fi
+  fi
+  salt=$(od -An -tx1 -N 32 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+  [[ $salt =~ ^[0-9a-f]{64}$ ]] || return 1
+  local tmp
+  tmp=$(mktemp "$ctx_dir/.salt-XXXXXX") || return 1
+  printf '%s\n' "$salt" >"$tmp"
+  mv -fT "$tmp" "$salt_file" || { rm -f "$tmp"; return 1; }
+  printf '%s\n' "$salt"
+}
+
+# Saves (agent, dir, session) under an opaque 24-hex handle in a private 0600
+# file and prints the handle. Passes sensitive strings through stdin only.
+save_context_handle() {
+  local agent=$1 dir=$2 session=${3:-} ctx_dir salt handle tmp
+  [[ -n $dir ]] || return 0
+  ctx_dir=$(private_contexts_dir) || return 0
+  salt=$(context_salt "$ctx_dir") || return 0
+  handle=$(printf '%s\0%s\0%s\0%s' "$salt" "$agent" "$dir" "$session" | sha256sum | cut -c1-24)
+  valid_context_id "$handle" || return 0
+  tmp=$(mktemp "$ctx_dir/.ctx-XXXXXX") || return 0
+  printf '%s\n%s\n%s\n' "$agent" "$dir" "$session" | jq -scR \
+    'split("\n") as $l | {agent: ($l[0] // ""), dir: ($l[1] // ""), session: ($l[2] // "")}' >"$tmp" ||
+    { rm -f "$tmp"; return 0; }
+  mv -fT "$tmp" "$ctx_dir/$handle.json" || { rm -f "$tmp"; return 0; }
+  # Keep the 30 newest handle files so polling never accumulates stale handles.
+  find "$ctx_dir" -maxdepth 1 -type f -name '[0-9a-f]*.json' -printf '%T@ %p\n' 2>/dev/null |
+    sort -n | head -n -30 | cut -d' ' -f2- | while IFS= read -r old; do
+      [[ -f $old && ! -L $old ]] && rm -f -- "$old"
+    done || true
+  printf '%s\n' "$handle"
+}
+
+CTX_AGENT=""
+CTX_DIR=""
+CTX_SESSION=""
+
+load_context_handle() {
+  local handle=$1 ctx_dir f line
+  CTX_AGENT="" CTX_DIR="" CTX_SESSION=""
+  valid_context_id "$handle" || return 1
+  ctx_dir=$(private_contexts_dir) || return 1
+  f="$ctx_dir/$handle.json"
+  [[ -f $f && ! -L $f && -O $f ]] || return 1
+  local lines=()
+  while IFS= read -r line; do
+    lines+=("$line")
+  done < <(jq -r '(.agent // ""), (.dir // ""), (.session // "")' <"$f" 2>/dev/null || true)
+  [[ ${#lines[@]} -ge 2 ]] || return 1
+  CTX_AGENT=${lines[0]}
+  CTX_DIR=${lines[1]}
+  CTX_SESSION=${lines[2]:-}
+  [[ -n $CTX_DIR ]]
+}
 
 # The agents omarchy-agent can open. Usage records also exist for things that
 # aren't agents (local models, ollama), and those can't take over a task.
@@ -192,7 +275,7 @@ resolve_active_context() {
     ACTIVE_SESSION="$ACT_SESSION"
     return 0
   fi
-  local now best_t id to at raw_dir dir t last_entry
+  local now best_t id to at raw_dir dir t last_entry=""
   now=$(date +%s)
   best_t=$((now - ACTIVE_WINDOW))
   for id in claude opencode pi; do
@@ -207,9 +290,11 @@ resolve_active_context() {
   done
   # An agent Relay cannot read counts from the moment it was handed the task,
   # bound to the project directory recorded in that handoff.
-  last_entry=$(jq -rR 'fromjson? | objects
-    | select((.to | type) == "string" and (.at | type) == "string" and (.dir | type) == "string")
-    | "\(.to)\t\(.at)\t\(.dir)"' "$STATE/handoffs.jsonl" 2>/dev/null | tail -n1 || true)
+  if [[ -f "$STATE/handoffs.jsonl" ]]; then
+    last_entry=$(jq -rR 'fromjson? | objects
+      | select((.to | type) == "string" and (.at | type) == "string" and (.dir | type) == "string")
+      | "\(.to)\t\(.at)\t\(.dir)"' <"$STATE/handoffs.jsonl" 2>/dev/null | tail -n1 || true)
+  fi
   if [[ -n $last_entry ]]; then
     to=${last_entry%%$'\t'*}
     local rest=${last_entry#*$'\t'}
@@ -313,19 +398,27 @@ pick_from_json() {
 cmd_status() {
   local json=false
   [[ ${1:-} == --json ]] && json=true
-  local agents current next alert
+  local agents current next alert ctx_id=""
   agents=$(agents_json)
   resolve_active_context
   current="$ACTIVE_AGENT"
   next=$(pick_from_json "$agents" "$current")
   alert=$(jq -r --arg c "$current" 'any(.[]; .id == $c and .over)' <<<"$agents")
   if $json; then
-    jq -nc --argjson agents "$agents" --arg current "$current" --arg next "$next" \
-      --arg activeDir "$ACTIVE_DIR" --arg activeSession "$ACTIVE_SESSION" \
+    if [[ -n $ACTIVE_DIR ]]; then
+      ctx_id=$(save_context_handle "$current" "$ACTIVE_DIR" "$ACTIVE_SESSION")
+    fi
+    # Pass private project, session, and last-handoff data over stdin, never in jq argv.
+    printf '%s\n%s\n%s\n' "$ACTIVE_DIR" "$ACTIVE_SESSION" "$(last_handoff_json)" | jq -scR \
+      --argjson agents "$agents" --arg current "$current" --arg next "$next" \
+      --arg contextId "$ctx_id" \
       --argjson alert "$alert" --argjson threshold "$threshold" \
       --arg mode "$($mock && echo mock || echo real)" --arg version "$VERSION" \
-      --argjson last "$(last_handoff_json)" \
-      '{version: $version, mode: $mode, threshold: $threshold, current: $current, activeDir: $activeDir, activeSession: $activeSession, next: $next, alert: $alert, agents: $agents, lastHandoff: $last}'
+      'split("\n") as $l
+       | {version: $version, mode: $mode, threshold: $threshold, current: $current,
+          activeDir: ($l[0] // ""), activeSession: ($l[1] // ""), contextId: $contextId,
+          next: $next, alert: $alert, agents: $agents,
+          lastHandoff: (($l[2] // "null") | fromjson? // null)}'
     return
   fi
   echo "Mode: $($mock && echo mock || echo real)   threshold: ${threshold}%"
@@ -496,12 +589,12 @@ transcript_cwd() {
     opencode_sql "$(opencode_db)" "select directory from $table where id = $(sql_quote "$sid")" | head -n1 || true
     ;;
   pi)
-    head -c 65536 "$ref" | head -n1 | jq -rR 'fromjson? | select(.type == "session") | .cwd // empty | strings' 2>/dev/null || true
+    head -c 65536 <"$ref" | head -n1 | jq -rR 'fromjson? | select(.type == "session") | .cwd // empty | strings' 2>/dev/null || true
     ;;
   *)
     # Claude Code files a session under the directory it was started in, which
     # is the first cwd it records (later lines can follow a cd elsewhere).
-    head -n 200 "$ref" | jq -rR 'fromjson? | .cwd? | strings' 2>/dev/null | head -n1 || true
+    head -n 200 <"$ref" | jq -rR 'fromjson? | .cwd? | strings' 2>/dev/null | head -n1 || true
     ;;
   esac
 }
@@ -646,12 +739,13 @@ same_relay_file() {
 logged_handoffs() {
   local log=$1 relay_dir=$2 id path
   [[ -f $log ]] || return 0
-  { jq -rR --arg d "$relay_dir/" '
-      fromjson? | objects
+  { RELAY_DIR_PREFIX="$relay_dir/" jq -rR '
+      env.RELAY_DIR_PREFIX as $d
+      | fromjson? | objects
       | select((.file | type) == "string" and (.fileId | type) == "string")
       | select(.file | startswith($d))
       | select(.file[($d | length):] | test("^handoff-[A-Za-z0-9-]+\\.md$"))
-      | "\(.fileId)\t\(.file)"' "$log" 2>/dev/null || true; } |
+      | "\(.fileId)\t\(.file)"' <"$log" 2>/dev/null || true; } |
     awk -F'\t' '!seen[$2]++' |
     while IFS=$'\t' read -r id path; do
       if same_relay_file "$id" "$path"; then printf '%s\t%s\n' "$id" "$path"; fi
@@ -848,14 +942,16 @@ launch_agent() {
 }
 
 cmd_handoff() {
-  local from="" to="" dir="" session="" note="" launch=true mem="$memory"
+  local from="" to="" dir="" session="" context="" note="" note_stdin=false launch=true mem="$memory"
   while (($#)); do
     case "$1" in
     --from) from=${2:-}; shift 2 ;;
     --to) to=${2:-}; shift 2 ;;
     --dir) dir=${2:-}; shift 2 ;;
     --session) session=${2:-}; shift 2 ;;
+    --context) context=${2:-}; shift 2 ;;
     --note) note=${2:-}; shift 2 ;;
+    --note-stdin) note_stdin=true; shift ;;
     --memory)
       [[ -z ${2:-} ]] || valid_memory "${2:-}" || die "invalid memory server name: ${2:-}"
       mem=${2:-}; shift 2 ;;
@@ -864,8 +960,23 @@ cmd_handoff() {
     esac
   done
 
-  resolve_active_context
-  [[ -n $from ]] || from="$ACTIVE_AGENT"
+  if $note_stdin; then
+    note=$(head -c 2000)
+  fi
+
+  if [[ -n $context ]]; then
+    [[ -z $dir && -z $session ]] || die "--context cannot be combined with --dir or --session"
+    load_context_handle "$context" || die "unknown or expired handoff context"
+    if [[ -n $from && -n $CTX_AGENT && $from != "$CTX_AGENT" ]]; then
+      die "context belongs to $CTX_AGENT, not $from"
+    fi
+    [[ -n $from ]] || from="$CTX_AGENT"
+    dir="$CTX_DIR"
+    session="$CTX_SESSION"
+  else
+    resolve_active_context
+    [[ -n $from ]] || from="$ACTIVE_AGENT"
+  fi
   [[ -n $from ]] || die "no current agent; pass --from"
   valid_id "$from" || die "invalid agent id: $from"
 
@@ -1021,11 +1132,13 @@ cmd_handoff() {
     fi
   fi
 
-  local log="$STATE/$($mock && echo mock/)handoffs.jsonl"
+  local log="$STATE/$($mock && echo mock/)handoffs.jsonl" log_ctx=""
+  log_ctx=$(save_context_handle "$to" "$dir" "")
   mkdir -p "$(dirname "$log")"
-  jq -nc --arg at "$(now_iso)" --arg from "$from" --arg to "$to" --arg dir "$dir" --arg file "$file" --arg via "$opened" \
-    --arg fileId "$file_id" \
-    '{at: $at, from: $from, to: $to, dir: $dir, file: $file, fileId: $fileId, via: $via}' >>"$log"
+  printf '%s\n%s\n' "$dir" "$file" | jq -scR \
+    --arg at "$(now_iso)" --arg from "$from" --arg to "$to" --arg via "$opened" \
+    --arg fileId "$file_id" --arg contextId "$log_ctx" \
+    'split("\n") as $l | {at: $at, from: $from, to: $to, dir: ($l[0] // ""), file: ($l[1] // ""), fileId: $fileId, contextId: $contextId, via: $via}' >>"$log"
   prune_handoffs "$log" "$relay_dir" "$file"
 
   echo "$file"
@@ -1073,16 +1186,27 @@ cmd_transcript() {
 }
 
 cmd_clean() {
-  local dir="" older_than=0
+  local dir="" context="" dir_stdin=false older_than=0
   while (($#)); do
     case "$1" in
     --dir) dir=${2:-}; shift 2 ;;
+    --context) context=${2:-}; shift 2 ;;
+    --dir-stdin) dir_stdin=true; shift ;;
     --older-than)
       [[ ${2:-} =~ ^[0-9]{1,4}$ ]] && ((10#${2} <= 3650)) || die "--older-than must be 0-3650 days"
       older_than=$((10#${2})); shift 2 ;;
     *) die "unknown clean option: $1" ;;
     esac
   done
+  if [[ -n $context ]]; then
+    [[ -z $dir ]] && ! $dir_stdin || die "--context cannot be combined with --dir or --dir-stdin"
+    load_context_handle "$context" || die "unknown or expired clean context"
+    dir="$CTX_DIR"
+  elif $dir_stdin; then
+    [[ -z $dir ]] || die "--dir-stdin cannot be combined with --dir"
+    IFS= read -r dir || true
+    [[ -n $dir ]] || die "no directory given on stdin"
+  fi
   [[ -n $dir ]] || dir="$PWD"
   [[ -d $dir ]] || die "directory not found: $dir"
   dir=$(cd "$dir" && pwd -P)

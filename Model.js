@@ -7,6 +7,7 @@
 
 var ID_RE = /^[a-z][a-z0-9-]{0,31}$/
 var MEMORY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/
+var CONTEXT_RE = /^[0-9a-f]{24}$/
 
 function text(v, max) {
   if (typeof v !== "string") return ""
@@ -15,6 +16,7 @@ function text(v, max) {
 
 function validId(v) { return typeof v === "string" && ID_RE.test(v) }
 function validMemory(v) { return typeof v === "string" && MEMORY_RE.test(v) }
+function validContextId(v) { return typeof v === "string" && CONTEXT_RE.test(v) }
 
 function cleanDir(v, home) {
   var s = text(v, 400)
@@ -65,6 +67,7 @@ function cleanHandoff(h) {
     to: h.to,
     dir: text(h.dir, 400),
     file: text(h.file, 500),
+    contextId: validContextId(h.contextId) ? h.contextId : "",
     via: ["t3", "desktop", "terminal", "none"].indexOf(v) >= 0 ? v : ""
   }
 }
@@ -164,12 +167,14 @@ function parseStatus(raw) {
   var next = validId(s.next) ? s.next : ""
   var activeDir = cleanDir(s.activeDir)
   var activeSession = activeDir !== "" ? text(s.activeSession, 500) : ""
+  var contextId = activeDir !== "" && validContextId(s.contextId) ? s.contextId : ""
   return {
     mode: s.mode === "mock" ? "mock" : "real",
     threshold: pct(s.threshold) || 90,
     current: current,
     activeDir: activeDir,
     activeSession: activeSession,
+    contextId: contextId,
     next: next,
     alert: s.alert === true && current !== "",
     agents: agents,
@@ -212,7 +217,7 @@ function shouldNotify(status, lastKey) {
 // project is bound and either mock mode is active or the project is explicitly
 // listed in approvedDirs (exact match after normalization).
 function canAutoHandoff(status, approvedDirs, home) {
-  if (!status || !status.alert || !status.next || !status.activeDir) return false
+  if (!status || !status.alert || !status.next || !status.activeDir || !status.contextId) return false
   if (status.mode === "mock") return true
   if (!Array.isArray(approvedDirs)) return false
   var h = cleanDir(home)

@@ -77,7 +77,7 @@ Item {
       } catch (e) {}
     }
     if (opened) {
-      Quickshell.execDetached(["hyprctl", "dispatch", "focuswindow", "title:^" + strings.t("title") + "$"])
+      Quickshell.execDetached(["hyprctl", "dispatch", 'hl.dsp.focus({ window = "title:^' + strings.t("title") + '$" })'])
       refreshAll()
       return
     }
@@ -166,23 +166,38 @@ Item {
 
   function handoff(to) {
     if (busy || !status || status.current === "" || !Model.validId(to)) return
-    if (status.activeDir === "") {
+    if (status.activeDir === "" || status.contextId === "") {
       showToast(strings.t("error.noProject"), true)
       return
     }
     pendingTarget = to
-    var cmd = baseArgs().concat(["handoff", "--from", status.current, "--to", to, "--dir", status.activeDir])
-    if (status.activeSession !== "") cmd = cmd.concat(["--session", status.activeSession])
+    var cmd = baseArgs().concat(["handoff", "--from", status.current, "--to", to, "--context", status.contextId])
     var trimmedNote = noteText.trim()
-    if (trimmedNote !== "") cmd = cmd.concat(["--note", trimmedNote.slice(0, 2000)])
+    if (trimmedNote !== "") {
+      cmd.push("--note-stdin")
+      handoffProc.pendingStdin = trimmedNote.slice(0, 2000)
+      handoffProc.stdinEnabled = true
+    } else {
+      handoffProc.pendingStdin = ""
+      handoffProc.stdinEnabled = false
+    }
     handoffProc.command = cmd
     handoffProc.running = true
   }
 
-  function cleanDir(dir) {
-    if (busy || !dir) return
-    cleanProc.command = baseArgs().concat(["clean", "--dir", dir])
-    cleanProc.running = true
+  function cleanContext(contextId, fallbackDir) {
+    if (busy) return
+    if (Model.validContextId(contextId)) {
+      cleanProc.pendingStdin = ""
+      cleanProc.stdinEnabled = false
+      cleanProc.command = baseArgs().concat(["clean", "--context", contextId])
+      cleanProc.running = true
+    } else if (fallbackDir) {
+      cleanProc.pendingStdin = fallbackDir + "\n"
+      cleanProc.stdinEnabled = true
+      cleanProc.command = baseArgs().concat(["clean", "--dir-stdin"])
+      cleanProc.running = true
+    }
   }
 
   function runMock(args) {
@@ -268,9 +283,18 @@ Item {
 
   Process {
     id: handoffProc
+    property string pendingStdin: ""
     stdout: StdioCollector { id: handoffOut }
     stderr: StdioCollector { id: handoffErr }
+    onStarted: {
+      if (stdinEnabled) {
+        write(pendingStdin)
+        pendingStdin = ""
+        stdinEnabled = false
+      }
+    }
     onExited: function(exitCode) {
+      pendingStdin = ""
       if (exitCode === 0) {
         var where = (handoffErr.text.match(/^opened: (t3|desktop|terminal)$/m) || [])[1] || "terminal"
         root.noteText = ""
@@ -284,9 +308,18 @@ Item {
 
   Process {
     id: cleanProc
+    property string pendingStdin: ""
     stdout: StdioCollector { id: cleanOut }
     stderr: StdioCollector { id: cleanErr }
+    onStarted: {
+      if (stdinEnabled) {
+        write(pendingStdin)
+        pendingStdin = ""
+        stdinEnabled = false
+      }
+    }
     onExited: function(exitCode) {
+      pendingStdin = ""
       if (exitCode === 0) root.showToast(cleanOut.text.trim() || strings.t("dashboard.cleaned"), false)
       else root.showToast(Model.text(cleanErr.text.replace(/^agent-relay:\s*/, ""), 200) || strings.t("error.handoff"), true)
       refreshSoon.restart()
@@ -389,7 +422,7 @@ Item {
           Item { Layout.fillWidth: true }
 
           Button {
-            visible: root.status !== null && root.status.activeDir !== ""
+            visible: root.status !== null && root.status.contextId !== ""
             iconText: "\u{f00e2}"
             text: win.wide ? strings.t("dashboard.clean") : ""
             fontSize: Style.font.caption
@@ -399,7 +432,7 @@ Item {
             bordered: true
             enabled: !root.busy
             tooltipText: strings.t("dashboard.cleanTooltip")
-            onClicked: root.cleanDir(root.status.activeDir)
+            onClicked: root.cleanContext(root.status.contextId, "")
           }
 
           Button {
@@ -621,7 +654,7 @@ Item {
                     spacing: Style.space(8)
 
                     Button {
-                      visible: root.status !== null && root.status.next !== "" && root.status.activeDir !== ""
+                      visible: root.status !== null && root.status.next !== "" && root.status.contextId !== ""
                       iconText: "\u{f04e1}"
                       text: root.busy ? strings.t("action.working")
                         : strings.t("action.handoff").arg(root.agentName(root.status ? root.status.next : ""))
@@ -668,7 +701,7 @@ Item {
                   required property var modelData
                   readonly property bool isCurrent: root.status !== null && modelData.id === root.status.current
                   readonly property bool canTake: modelData.installed && !modelData.over && !isCurrent
-                    && root.status !== null && root.status.activeDir !== ""
+                    && root.status !== null && root.status.contextId !== ""
 
                   Layout.fillWidth: true
                   implicitHeight: agentCardCol.implicitHeight + Style.space(18)
@@ -928,7 +961,7 @@ Item {
                         Item { Layout.fillWidth: true }
 
                         Button {
-                          visible: histRow.modelData.dir !== ""
+                          visible: histRow.modelData.contextId !== "" || histRow.modelData.dir !== ""
                           text: strings.t("dashboard.clean")
                           fontSize: Style.font.caption
                           verticalPadding: Style.space(2)
@@ -936,7 +969,7 @@ Item {
                           fontFamily: root.fontFamily
                           bordered: true
                           enabled: !root.busy
-                          onClicked: root.cleanDir(histRow.modelData.dir)
+                          onClicked: root.cleanContext(histRow.modelData.contextId, histRow.modelData.dir)
                         }
 
                         Button {

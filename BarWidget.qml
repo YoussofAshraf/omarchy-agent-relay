@@ -152,19 +152,20 @@ Panel {
       Quickshell.execDetached(args.concat([strings.t("notify.none")]))
       return
     }
-    if (s.activeDir === "") {
+    if (s.activeDir === "" || s.contextId === "") {
       Quickshell.execDetached(args.concat([strings.t("notify.noProject")]))
       return
     }
-    // Action words are fixed literals; dynamic args go after --with.
+    // Action words are fixed literals; dynamic args go after --with using an
+    // opaque context handle so private project paths and session refs never
+    // appear in notification or handoff process arguments.
     var action = ["--action", strings.t("action.handoffShort"), cli]
     if (mock) action.push("--mock")
     action = action.concat(["--threshold", String(threshold), "--via", via])
     if (handoffMaxAgeDays > 0) action = action.concat(["--max-age", String(handoffMaxAgeDays)])
-    action = action.concat(["handoff", "--with", "--from", s.current, "--to", s.next, "--dir", s.activeDir])
-    if (s.activeSession !== "") action = action.concat(["--session", s.activeSession])
+    action = action.concat(["handoff", "--with", "--from", s.current, "--to", s.next, "--context", s.contextId])
     if (memory !== "") action = action.concat(["--memory", memory])
-    var body = strings.t("notify.body").arg(displayDir(s.activeDir)).arg(agentName(s.next))
+    var body = strings.t("notify.body").arg(agentName(s.next))
     Quickshell.execDetached(args.concat([body]).concat(action))
   }
 
@@ -190,16 +191,14 @@ Panel {
 
   function handoff(to) {
     if (busy || !status || status.current === "" || !Model.validId(to)) return
-    if (status.activeDir === "") {
+    if (status.activeDir === "" || status.contextId === "") {
       messageIsError = true
       message = strings.t("error.noProject")
       return
     }
     pendingTarget = to
     message = ""
-    var cmd = baseArgs().concat(["handoff", "--from", status.current, "--to", to, "--dir", status.activeDir])
-    if (status.activeSession !== "") cmd = cmd.concat(["--session", status.activeSession])
-    handoffProc.command = cmd
+    handoffProc.command = baseArgs().concat(["handoff", "--from", status.current, "--to", to, "--context", status.contextId])
     handoffProc.running = true
   }
 
@@ -384,7 +383,7 @@ Panel {
             }
 
             Button {
-              visible: root.status !== null && root.status.next !== "" && root.status.activeDir !== ""
+              visible: root.status !== null && root.status.next !== "" && root.status.contextId !== ""
               iconText: "\u{f04e1}"
               text: root.busy ? strings.t("action.working")
                 : strings.t("action.handoff").arg(root.agentName(root.status ? root.status.next : ""))
@@ -441,7 +440,7 @@ Panel {
 
                 Button {
                   id: rowButton
-                  visible: agentRow.canTake && root.status && root.status.current !== "" && root.status.activeDir !== ""
+                  visible: agentRow.canTake && root.status && root.status.current !== "" && root.status.contextId !== ""
                   anchors.right: parent.right
                   anchors.verticalCenter: parent.verticalCenter
                   text: strings.t("action.handoffShort")

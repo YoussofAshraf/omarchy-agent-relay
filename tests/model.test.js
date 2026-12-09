@@ -2,10 +2,10 @@
 const fs = require("fs")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,cleanDir,isHandoffPath,pct,parseStatus,parseLog,parseWidgetSettings,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,minutesSince,durationParts})")(M)
+new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,validContextId,cleanDir,isHandoffPath,pct,parseStatus,parseLog,parseWidgetSettings,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,minutesSince,durationParts})")(M)
 
 const ok = {
-  mode: "mock", threshold: 90, current: "mock-alpha", activeDir: "/tmp/r", activeSession: "/tmp/s.jsonl", next: "mock-beta", alert: true,
+  mode: "mock", threshold: 90, current: "mock-alpha", activeDir: "/tmp/r", activeSession: "/tmp/s.jsonl", contextId: "0123456789abcdef01234567", next: "mock-beta", alert: true,
   agents: [
     { id: "mock-alpha", name: "Mock Alpha", installed: true, hasLimits: true, percent: 95, window: "Session (5-hour)", over: true },
     { id: "mock-beta", name: "Mock Beta", installed: true, hasLimits: true, percent: 10, window: "Session (5-hour)", over: false },
@@ -48,7 +48,8 @@ const cases = [
   ["past or bad reset is 0", M.minutesUntil("bad", 0) === 0 && M.minutesUntil("2000-01-01T00:00:00Z", Date.now()) === 0],
   ["accepts valid memory names", ["cachly", "mem0", "my_mem-1.0"].every(v => M.validMemory(v) === true)],
   ["rejects invalid memory names", ["", "-flag", "a b", "../x", "a".repeat(41), null].every(v => M.validMemory(v) === false)],
-  ["parses bound activeDir and activeSession", s.activeDir === "/tmp/r" && s.activeSession === "/tmp/s.jsonl"],
+  ["parses bound activeDir and activeSession", s.activeDir === "/tmp/r" && s.activeSession === "/tmp/s.jsonl" && s.contextId === "0123456789abcdef01234567"],
+  ["rejects invalid contextId", M.validContextId("0123456789abcdef01234567") === true && ["", "short", "../etc/passwd", "ZZZZZZZZZZZZZZZZZZZZZZZZ"].every(v => M.validContextId(v) === false)],
   ["drops traversal activeDir and its session", (() => {
     const bad = M.parseStatus(JSON.stringify(Object.assign({}, ok, { activeDir: "/tmp/../etc", activeSession: "/tmp/s.jsonl" })))
     return bad.activeDir === "" && bad.activeSession === ""

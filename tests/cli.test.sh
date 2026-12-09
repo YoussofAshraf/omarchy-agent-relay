@@ -365,6 +365,23 @@ cp "$ACT/claude/projects/-p/s.jsonl" "$ACT/outside.jsonl"
 check "session: rejects a file outside the agent session root" '! act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/outside.jsonl" 2>/dev/null'
 ln -s "$ACT/claude/projects/-p/s.jsonl" "$ACT/claude/projects/-p/link.jsonl"
 check "session: rejects a symlinked session file" '! act_cmd handoff --no-launch --from claude --to opencode --dir "$ACT_A" --session "$ACT/claude/projects/-p/link.jsonl" 2>/dev/null'
+# Opaque context handle: status emits 24-hex handle in private 700/600 store,
+# never passes private paths in jq argv, and handoff/clean accept --context and stdin.
+rm -f "$ACT/claude/projects/-p/priv.jsonl"
+touch "$ACT/claude/projects/-p/s.jsonl"
+JQWRAP="$FIX/jqwrap"; mkdir -p "$JQWRAP"
+printf '#!/bin/bash\nprintf "%%s\\n" "$@" >>"%s/jq-args"\nexec %q "$@"\n' "$FIX" "$(command -v jq)" >"$JQWRAP/jq"; chmod +x "$JQWRAP/jq"
+rm -f "$FIX/jq-args"
+st_ctx=$(PATH="$JQWRAP:$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$ACT/default" \
+  CLAUDE_CONFIG_DIR="$ACT/claude" AGENT_RELAY_OPENCODE_DB="$ACT/none.db" AGENT_RELAY_PI_SESSIONS="$ACT/none" \
+  AGENT_RELAY_STATE="$ACT/state" "$CLI" status --json)
+ctx_id=$(jq -r .contextId <<<"$st_ctx")
+check "context: status emits a 24-hex opaque handle" '[[ $ctx_id =~ ^[0-9a-f]{24}$ && $(stat -c %a "$ACT/state/contexts") == 700 && $(stat -c %a "$ACT/state/contexts/$ctx_id.json") == 600 ]]'
+check "context: status polling never passes private paths or session refs in jq argv" '! grep -qF "$ACT_A" "$FIX/jq-args" && ! grep -qF "$ACT_B" "$FIX/jq-args" && ! grep -qF "projects/-p/s.jsonl" "$FIX/jq-args"'
+check "context: handoff --context with --note-stdin works without --dir or --session" 'printf "STDIN-NOTE-MARK sk-mock1234567890abcdefghij\n" | act_cmd handoff --no-launch --context "$ctx_id" --to opencode --note-stdin >/dev/null 2>&1 && grep -q PROJ-A-MARK "$ACT_A/.relay/handoff.md" && grep -q STDIN-NOTE-MARK "$ACT_A/.relay/handoff.md" && ! grep -q "sk-mock1234567890" "$ACT_A/.relay/handoff.md"'
+check "context: rejects unknown handle or mismatched agent" '! act_cmd handoff --no-launch --context 000000000000000000000000 --to opencode 2>/dev/null && ! act_cmd handoff --no-launch --context "$ctx_id" --from opencode --to claude 2>/dev/null && ! act_cmd handoff --no-launch --context "$ctx_id" --dir "$ACT_A" --to opencode 2>/dev/null'
+check "context: clean --context removes Relay handoffs without passing path" 'out=$(act_cmd clean --context "$ctx_id") && grep -q "^Removed " <<<"$out" && [[ ! -L $ACT_A/.relay/handoff.md ]]'
+check "context: clean --dir-stdin reads directory from stdin" 'act_cmd handoff --no-launch --context "$ctx_id" --to opencode >/dev/null 2>&1 && out=$(printf "%s\n" "$ACT_A" | act_cmd clean --dir-stdin) && [[ $out == "Removed 1 handoff." ]]'
 # Waits for a stub to be called, since launches run in the background.
 called() { local i; for i in $(seq 40); do [[ -s $CALLS/$1 ]] && return 0; sleep 0.05; done; return 1; }
 # Waits a moment, then makes sure a stub was never called.

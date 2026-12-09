@@ -144,6 +144,10 @@ In the panel, set `mock` to `true`, then use **Alpha → 95%** and **Hand off to
   hooks, external diff, textconv and signature checks switched off, so a
   project's git config cannot make Relay run a command.
 - Real launches pass the prompt as a single argument; nothing is run through a shell.
+- Status polling, UI actions, and notifications never put private project paths
+  or session references in process arguments: Relay binds them under an opaque
+  24-hex handle in a private (`0700`/`0600`) folder under
+  `~/.local/state/agent-relay/` and passes sensitive values through stdin.
 
 ## Notes
 

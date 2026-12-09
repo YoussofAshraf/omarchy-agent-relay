@@ -72,7 +72,7 @@
   "message.handedOff.terminal": "Handed off to %1",
   "message.handoffFile": "It continues from .relay/handoff.md in the project.",
   "notify.title": "%1 is at %2% of its limit",
-  "notify.body": "Hand %1 to %2 so it carries on from here.",
+  "notify.body": "Hand the bound project to %1 (open panel to check the project first).",
   "notify.noProject": "No active project is bound. Open a session or hand off from CLI with --dir.",
   "notify.none": "No other agent has room left.",
   "error.status": "Couldn't read agent usage.",
