@@ -49,17 +49,19 @@ Item {
   property string noteText: ""
   property string orderDraft: ""
   property string memoryDraft: ""
+  property string refreshDraft: ""
   property string pendingTarget: ""
   property string toastText: ""
   property bool toastIsError: false
 
   readonly property var currentAgent: Model.find(status, status ? status.current : "")
-  readonly property bool busy: handoffProc.running || cleanProc.running || saveProc.running
+  readonly property bool busy: handoffProc.running || cleanProc.running || approveProc.running || saveProc.running
   readonly property bool alert: status !== null && status.alert
+  readonly property var approvedDirs: status && Array.isArray(status.approvedDirs) ? status.approvedDirs : []
   readonly property bool currentProjectApproved: {
     if (!status || status.activeDir === "") return false
     var h = Model.cleanDir(homeDir)
-    var list = cfg.autoHandoffDirs || []
+    var list = approvedDirs.concat(cfg.autoHandoffDirs || [])
     for (var i = 0; i < list.length; i++) {
       if (Model.cleanDir(list[i], h) === status.activeDir) return true
     }
@@ -131,7 +133,7 @@ Item {
   function baseArgs() {
     var args = [cli]
     if (cfg.mock) args.push("--mock")
-    args = args.concat(["--threshold", String(cfg.threshold), "--order", cfg.order, "--via", cfg.via])
+    args = args.concat(["--threshold", String(cfg.threshold), "--order", cfg.order, "--via", cfg.via, "--active-window", String(cfg.activeWindowMin)])
     if (cfg.memory !== "") args.push("--memory", cfg.memory)
     if (cfg.handoffMaxAgeDays > 0) args.push("--max-age", String(cfg.handoffMaxAgeDays))
     return args
@@ -140,6 +142,7 @@ Item {
   function syncDrafts() {
     orderDraft = cfg.order
     memoryDraft = cfg.memory
+    refreshDraft = String(cfg.refreshSec)
   }
 
   function reloadConfig() {
@@ -217,28 +220,20 @@ Item {
     saveProc.running = true
   }
 
-  function toggleApproveDir(dir) {
-    var clean = Model.cleanDir(dir, homeDir)
-    if (clean === "") return
-    var h = Model.cleanDir(homeDir)
-    var current = cfg.autoHandoffDirs || []
-    var next = []
-    var existed = false
-    for (var i = 0; i < current.length; i++) {
-      if (Model.cleanDir(current[i], h) === clean) existed = true
-      else next.push(current[i])
-    }
-    if (!existed) next.push(displayDir(clean))
-    saveSetting("autoHandoffDirs", next)
+  function toggleApproveActive() {
+    if (busy || !status || !Model.validContextId(status.contextId)) return
+    approveProc.pendingStdin = ""
+    approveProc.stdinEnabled = false
+    approveProc.command = baseArgs().concat(["approve", "--toggle", "--context", status.contextId])
+    approveProc.running = true
   }
 
   function removeApprovedDir(entry) {
-    var current = cfg.autoHandoffDirs || []
-    var next = []
-    for (var i = 0; i < current.length; i++) {
-      if (current[i] !== entry) next.push(current[i])
-    }
-    saveSetting("autoHandoffDirs", next)
+    if (busy || !entry) return
+    approveProc.pendingStdin = entry + "\n"
+    approveProc.stdinEnabled = true
+    approveProc.command = baseArgs().concat(["approve", "--remove-stdin"])
+    approveProc.running = true
   }
 
   // ---------- Config watcher & processes ----------
@@ -322,6 +317,26 @@ Item {
       pendingStdin = ""
       if (exitCode === 0) root.showToast(cleanOut.text.trim() || strings.t("dashboard.cleaned"), false)
       else root.showToast(Model.text(cleanErr.text.replace(/^agent-relay:\s*/, ""), 200) || strings.t("error.handoff"), true)
+      refreshSoon.restart()
+    }
+  }
+
+  Process {
+    id: approveProc
+    property string pendingStdin: ""
+    stdout: StdioCollector { id: approveOut }
+    stderr: StdioCollector { id: approveErr }
+    onStarted: {
+      if (stdinEnabled) {
+        write(pendingStdin)
+        pendingStdin = ""
+        stdinEnabled = false
+      }
+    }
+    onExited: function(exitCode) {
+      pendingStdin = ""
+      if (exitCode === 0) root.showToast(approveOut.text.trim() || strings.t("dashboard.saved").arg("approvedDirs"), false)
+      else root.showToast(Model.text(approveErr.text.replace(/^agent-relay:\s*/, ""), 200) || strings.t("dashboard.saveError"), true)
       refreshSoon.restart()
     }
   }
@@ -667,7 +682,7 @@ Item {
                     }
 
                     Button {
-                      visible: root.cfg.autoHandoff && root.status !== null && root.status.activeDir !== "" && !root.cfg.mock
+                      visible: root.cfg.autoHandoff && root.status !== null && root.status.contextId !== "" && !root.cfg.mock
                       iconText: root.currentProjectApproved ? "\u{f012c}" : "\u{f0415}"
                       text: root.currentProjectApproved
                         ? strings.t("dashboard.autoApproved")
@@ -678,7 +693,7 @@ Item {
                       fontFamily: root.fontFamily
                       bordered: true
                       enabled: !root.busy
-                      onClicked: root.toggleApproveDir(root.status.activeDir)
+                      onClicked: root.toggleApproveActive()
                     }
                   }
                 }
@@ -1005,6 +1020,111 @@ Item {
                 width: parent.width
                 spacing: Style.space(10)
 
+                // Watch Interval (refreshSec)
+                SettingCard {
+                  title: strings.t("dashboard.set.refreshSec")
+                  hint: strings.t("dashboard.set.refreshSecHint")
+
+                  Flow {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+                    Repeater {
+                      model: [
+                        { sec: 10, label: "10s" },
+                        { sec: 30, label: "30s" },
+                        { sec: 60, label: "1m" },
+                        { sec: 120, label: "2m" },
+                        { sec: 300, label: "5m" }
+                      ]
+                      ChoicePill {
+                        required property var modelData
+                        label: modelData.label
+                        active: root.cfg.refreshSec === modelData.sec
+                        onClicked: root.saveSetting("refreshSec", modelData.sec)
+                      }
+                    }
+                  }
+
+                  RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+
+                    Rectangle {
+                      Layout.fillWidth: true
+                      height: Style.space(28)
+                      radius: Style.space(4)
+                      color: Util.alpha(root.fg, 0.06)
+                      border.color: refreshInput.activeFocus ? root.accent : root.cardBorder
+                      border.width: 1
+
+                      TextInput {
+                        id: refreshInput
+                        anchors.fill: parent
+                        anchors.leftMargin: Style.space(8)
+                        anchors.rightMargin: Style.space(8)
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: root.fg
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                        clip: true
+                        text: root.refreshDraft
+                        onTextChanged: root.refreshDraft = text
+                        Keys.onEscapePressed: rootFocus.forceActiveFocus()
+                      }
+
+                      PlainText {
+                        visible: refreshInput.text === "" && !refreshInput.activeFocus
+                        anchors.verticalCenter: parent.verticalCenter
+                        anchors.left: parent.left
+                        anchors.leftMargin: Style.space(8)
+                        font.pixelSize: Style.font.caption
+                        color: root.muted
+                        text: strings.t("dashboard.set.refreshPlaceholder")
+                      }
+                    }
+
+                    Button {
+                      text: strings.t("dashboard.save")
+                      fontSize: Style.font.caption
+                      verticalPadding: Style.space(2)
+                      foreground: root.fg
+                      fontFamily: root.fontFamily
+                      bordered: true
+                      enabled: {
+                        var n = Number(root.refreshDraft.trim())
+                        return !root.busy && /^\d+$/.test(root.refreshDraft.trim()) && n >= 5 && n <= 600
+                      }
+                      onClicked: root.saveSetting("refreshSec", Math.round(Number(root.refreshDraft.trim())))
+                    }
+                  }
+                }
+
+                // Active Agent Window (activeWindowMin)
+                SettingCard {
+                  title: strings.t("dashboard.set.activeWindow")
+                  hint: strings.t("dashboard.set.activeWindowHint")
+
+                  Flow {
+                    Layout.fillWidth: true
+                    spacing: Style.space(6)
+                    Repeater {
+                      model: [
+                        { min: 30, label: "30m" },
+                        { min: 60, label: "1h" },
+                        { min: 120, label: "2h" },
+                        { min: 360, label: "6h" },
+                        { min: 1440, label: "24h" }
+                      ]
+                      ChoicePill {
+                        required property var modelData
+                        label: modelData.label
+                        active: root.cfg.activeWindowMin === modelData.min
+                        onClicked: root.saveSetting("activeWindowMin", modelData.min)
+                      }
+                    }
+                  }
+                }
+
                 // Threshold
                 SettingCard {
                   title: strings.t("dashboard.set.threshold")
@@ -1166,12 +1286,12 @@ Item {
                   }
 
                   ColumnLayout {
-                    visible: root.cfg.autoHandoff || (root.cfg.autoHandoffDirs && root.cfg.autoHandoffDirs.length > 0)
+                    visible: root.cfg.autoHandoff || root.approvedDirs.length > 0
                     Layout.fillWidth: true
                     spacing: Style.space(4)
 
                     Repeater {
-                      model: root.cfg.autoHandoffDirs || []
+                      model: root.approvedDirs
 
                       RowLayout {
                         id: dirChip
@@ -1183,7 +1303,7 @@ Item {
                           Layout.fillWidth: true
                           elide: Text.ElideMiddle
                           font.pixelSize: Style.font.caption
-                          text: dirChip.modelData
+                          text: root.displayDir(dirChip.modelData)
                         }
 
                         Button {
@@ -1200,7 +1320,7 @@ Item {
                     }
 
                     Button {
-                      visible: root.status !== null && root.status.activeDir !== "" && !root.currentProjectApproved
+                      visible: root.status !== null && root.status.contextId !== "" && !root.currentProjectApproved
                       iconText: "\u{f0415}"
                       text: strings.t("dashboard.approveProject")
                       fontSize: Style.font.caption
@@ -1209,7 +1329,7 @@ Item {
                       fontFamily: root.fontFamily
                       bordered: true
                       enabled: !root.busy
-                      onClicked: root.toggleApproveDir(root.status.activeDir)
+                      onClicked: root.toggleApproveActive()
                     }
                   }
                 }

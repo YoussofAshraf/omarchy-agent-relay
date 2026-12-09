@@ -88,9 +88,10 @@ files stay in the project folders where they were written. Delete a project's
 | `mock` | `false`. Two fake agents, `mock-alpha` and `mock-beta`, that spend no tokens |
 | `threshold` | `90`. Percent of the agent's highest limit |
 | `order` | `"claude codex opencode pi"`. Agents to prefer as the next one |
-| `refreshSec` | `30` |
-| `autoHandoff` | `false`. Hand off automatically for projects listed in `autoHandoffDirs` instead of notifying; unlisted projects still ask for confirmation with the project path |
-| `autoHandoffDirs` | `[]`. Project directories explicitly approved for `autoHandoff` (exact paths; `"~/"` allowed) |
+| `refreshSec` | `30`. How often to re-read usage and active sessions (`5`–`600` seconds) |
+| `activeWindowMin` | `120`. How long a recent session counts as the active agent (`5`–`1440` minutes) |
+| `autoHandoff` | `false`. Hand off automatically for approved projects (stored privately in `~/.local/state/agent-relay/approved-dirs.json` via Dashboard or `bin/agent-relay approve`, or optionally `autoHandoffDirs`) instead of notifying; unlisted projects still ask for confirmation |
+| `autoHandoffDirs` | `[]`. Optional extra project directories approved for `autoHandoff` (Dashboard stores approvals privately in `0600` state instead of `shell.json`) |
 | `via` | `"t3"`. `"t3"`, `"desktop"` or `"terminal"` |
 | `memory` | `""` (off). Optional MCP memory server name (e.g. `"cachly"`) to reference in handoffs so the next agent also loads prior session lessons |
 | `handoffMaxAgeDays` | `0` (off). Optional age limit in days (`1`–`3650`) for Relay handoffs, in addition to the 10-handoff cap |

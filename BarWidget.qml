@@ -23,7 +23,8 @@ import "Model.js" as Model
 //                      no tokens; try the whole flow with them first
 //   threshold (90)     usage percent that counts as near the limit
 //   order ("claude codex opencode pi")  agents to prefer as the next one
-//   refreshSec (30)    how often to re-read usage
+//   refreshSec (30)    how often to re-read usage (5-600 seconds)
+//   activeWindowMin (120) how long a recent session counts as active (5-1440 min)
 //   autoHandoff (false) hand off by itself when the threshold is crossed,
 //                      instead of only notifying (only for projects listed in
 //                      autoHandoffDirs; other projects still ask via notification)
@@ -59,6 +60,10 @@ Panel {
   readonly property int refreshSec: {
     var n = Math.round(Number(setting("refreshSec", 30)))
     return isFinite(n) ? Math.max(5, Math.min(600, n)) : 30
+  }
+  readonly property int activeWindowMin: {
+    var n = Math.round(Number(setting("activeWindowMin", 120)))
+    return isFinite(n) && n >= 5 && n <= 1440 ? n : 120
   }
   readonly property bool autoHandoff: setting("autoHandoff", false) === true
   readonly property var autoHandoffDirs: {
@@ -100,7 +105,7 @@ Panel {
   function baseArgs() {
     var args = [cli]
     if (mock) args.push("--mock")
-    args = args.concat(["--threshold", String(threshold), "--order", order, "--via", via])
+    args = args.concat(["--threshold", String(threshold), "--order", order, "--via", via, "--active-window", String(activeWindowMin)])
     if (memory !== "") args.push("--memory", memory)
     if (handoffMaxAgeDays > 0) args.push("--max-age", String(handoffMaxAgeDays))
     return args

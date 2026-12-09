@@ -382,6 +382,21 @@ check "context: handoff --context with --note-stdin works without --dir or --ses
 check "context: rejects unknown handle or mismatched agent" '! act_cmd handoff --no-launch --context 000000000000000000000000 --to opencode 2>/dev/null && ! act_cmd handoff --no-launch --context "$ctx_id" --from opencode --to claude 2>/dev/null && ! act_cmd handoff --no-launch --context "$ctx_id" --dir "$ACT_A" --to opencode 2>/dev/null'
 check "context: clean --context removes Relay handoffs without passing path" 'out=$(act_cmd clean --context "$ctx_id") && grep -q "^Removed " <<<"$out" && [[ ! -L $ACT_A/.relay/handoff.md ]]'
 check "context: clean --dir-stdin reads directory from stdin" 'act_cmd handoff --no-launch --context "$ctx_id" --to opencode >/dev/null 2>&1 && out=$(printf "%s\n" "$ACT_A" | act_cmd clean --dir-stdin) && [[ $out == "Removed 1 handoff." ]]'
+# Private approved-dirs store (0600 file, zero paths in jq argv) & --active-window
+rm -f "$FIX/jq-args"
+out=$(PATH="$JQWRAP:$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$ACT/default" \
+  CLAUDE_CONFIG_DIR="$ACT/claude" AGENT_RELAY_OPENCODE_DB="$ACT/none.db" AGENT_RELAY_PI_SESSIONS="$ACT/none" \
+  AGENT_RELAY_STATE="$ACT/state" "$CLI" approve --toggle --context "$ctx_id")
+check "approve: stores approved project privately with no paths in jq argv" '[[ $out == "Approved project." && $(stat -c %a "$ACT/state/approved-dirs.json") == 600 && $(act_cmd status --json | jq -r ".approvedDirs[0]") == "$ACT_A" ]] && ! grep -qF "$ACT_A" "$FIX/jq-args"'
+rm -f "$FIX/jq-args"
+out=$(printf '%s\n' "$ACT_A" | PATH="$JQWRAP:$STUB:$PATH" AGENT_RELAY_USAGE_DIR="$FIX/usage" AGENT_RELAY_DEFAULT_AGENT_FILE="$ACT/default" \
+  CLAUDE_CONFIG_DIR="$ACT/claude" AGENT_RELAY_OPENCODE_DB="$ACT/none.db" AGENT_RELAY_PI_SESSIONS="$ACT/none" \
+  AGENT_RELAY_STATE="$ACT/state" "$CLI" approve --remove-stdin)
+check "approve: --remove-stdin removes project with no paths in jq argv" '[[ $out == "Removed approval." && $(act_cmd status --json | jq -r ".approvedDirs | length") == 0 ]] && ! grep -qF "$ACT_A" "$FIX/jq-args"'
+touch -d "3 hours ago" "$ACT/claude/projects/-p/s.jsonl"
+rm -f "$ACT/state/handoffs.jsonl"
+check "active-window: extends recency window when configured" '[[ $(act_cmd status --json | jq -r .current) == opencode && $(act_cmd --active-window 240 status --json | jq -r .current) == claude ]]'
+check "active-window: rejects out-of-range values" '! "$CLI" --active-window 2 status && ! "$CLI" --active-window 9999 status'
 # Waits for a stub to be called, since launches run in the background.
 called() { local i; for i in $(seq 40); do [[ -s $CALLS/$1 ]] && return 0; sleep 0.05; done; return 1; }
 # Waits a moment, then makes sure a stub was never called.

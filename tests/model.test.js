@@ -78,13 +78,18 @@ const cases = [
     const raw = JSON.stringify({
       bar: { layout: { right: [
         { id: "other" },
-        { id: "usv.agent-relay", threshold: 85, via: "desktop", memory: "cachly", handoffMaxAgeDays: 7, autoHandoff: true, autoHandoffDirs: ["~/work", "/bad/../x"], mock: true }
+        { id: "usv.agent-relay", threshold: 85, refreshSec: 15, activeWindowMin: 360, via: "desktop", memory: "cachly", handoffMaxAgeDays: 7, autoHandoff: true, autoHandoffDirs: ["~/work", "/bad/../x"], mock: true }
       ] } }
     })
     const c = M.parseWidgetSettings(raw, "usv.agent-relay")
-    return c.threshold === 85 && c.via === "desktop" && c.memory === "cachly"
+    return c.threshold === 85 && c.refreshSec === 15 && c.activeWindowMin === 360
+      && c.via === "desktop" && c.memory === "cachly"
       && c.handoffMaxAgeDays === 7 && c.autoHandoff === true
       && c.autoHandoffDirs.length === 1 && c.autoHandoffDirs[0] === "~/work" && c.mock === true
+  })()],
+  ["autoHandoff honors private status.approvedDirs without shell.json list", (() => {
+    const r = M.parseStatus(JSON.stringify(Object.assign({}, ok, { mode: "real", activeDir: "/home/u/priv", approvedDirs: ["/home/u/priv"] })))
+    return M.canAutoHandoff(r, [], "/home/u") === true
   })()],
   ["minutesSince computes elapsed minutes", M.minutesSince("2026-12-08T15:00:00Z", Date.parse("2026-12-08T15:45:00Z")) === 45]
 ]

@@ -10,7 +10,7 @@
 
 set -euo pipefail
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 STATE="${AGENT_RELAY_STATE:-$HOME/.local/state/agent-relay}"
 MOCK_ROOT="$STATE/mock"
 REAL_USAGE="${AGENT_RELAY_USAGE_DIR:-$HOME/.local/state/omarchy/agents/usage}"
@@ -31,10 +31,11 @@ order="claude codex opencode pi"
 via=t3
 memory=""
 max_age_days=0
+active_window_min=120
 
 usage() {
   cat <<'EOF'
-Usage: agent-relay [--mock] [--threshold N] [--order "a b c"] [--via WHERE] [--memory NAME] [--max-age DAYS] <command>
+Usage: agent-relay [--mock] [--threshold N] [--order "a b c"] [--via WHERE] [--memory NAME] [--max-age DAYS] [--active-window MIN] <command>
 
 Commands:
   status [--json]                 Each agent's usage and the suggested next agent
@@ -42,6 +43,8 @@ Commands:
   handoff [--from ID] [--to ID] [--context HANDLE | --dir DIR [--session REF]] [--note TEXT | --note-stdin] [--memory NAME] [--no-launch]
                                   Write .relay/handoff.md in DIR and open the
                                   next agent on it
+  approve [--context HANDLE | --toggle --context HANDLE | --add-stdin | --remove-stdin]
+                                  Manage private auto-handoff approved projects
   clean [--context HANDLE | --dir DIR | --dir-stdin] [--older-than DAYS]
                                   Remove handoffs Relay wrote in DIR (or older
                                   than DAYS); leaves all other files untouched
@@ -55,15 +58,16 @@ Commands:
   mock clean                      Remove everything mock mode created
 
 Options:
-  --mock          Use the fake agents (no model is called, no tokens are spent)
-  --threshold N   Usage percent that counts as "near the limit" (default 90)
-  --order "..."   Agents to prefer as the next one, first to last
-  --via WHERE     Where the next agent opens: t3 (default), desktop or terminal.
-                  Each falls back to the ones after it: T3 Code, then the
-                  agent's desktop app, then the agent's CLI in a terminal.
-  --memory NAME   Optional MCP memory server (e.g. cachly) to reference in the
-                  handoff so the next agent also loads prior session lessons
-  --max-age DAYS  Optional age limit in days for Relay handoffs (0 disables)
+  --mock              Use the fake agents (no model is called, no tokens are spent)
+  --threshold N       Usage percent that counts as "near the limit" (default 90)
+  --order "..."       Agents to prefer as the next one, first to last
+  --via WHERE         Where the next agent opens: t3 (default), desktop or terminal.
+                      Each falls back to the ones after it: T3 Code, then the
+                      agent's desktop app, then the agent's CLI in a terminal.
+  --memory NAME       Optional MCP memory server (e.g. cachly) to reference in the
+                      handoff so the next agent also loads prior session lessons
+  --max-age DAYS      Optional age limit in days for Relay handoffs (0 disables)
+  --active-window MIN How long a recent session counts as active (5-1440, default 120)
 EOF
 }
 
@@ -93,6 +97,31 @@ record_id() { [[ $1 == cursor-agent ]] && echo cursor || echo "$1"; }
 valid_id() { [[ $1 =~ ^[a-z][a-z0-9-]{0,31}$ ]]; }
 valid_memory() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ ]]; }
 valid_context_id() { [[ $1 =~ ^[0-9a-f]{24}$ ]]; }
+
+# Private state directory (0700) for opaque handles and private approved-dirs.
+private_state_dir() {
+  local base="$STATE"
+  $mock && base="$MOCK_ROOT"
+  if [[ -L $base ]]; then return 1; fi
+  if [[ -e $base ]]; then
+    [[ -d $base && -O $base ]] || return 1
+  else
+    mkdir -p -m 700 "$base" || return 1
+  fi
+  (cd "$base" && [[ -O . && ! -L $base ]] && chmod 700 .) || return 1
+  (cd "$base" && pwd -P)
+}
+
+approved_dirs_json() {
+  local sdir f
+  sdir=$(private_state_dir) || { echo "[]"; return 0; }
+  f="$sdir/approved-dirs.json"
+  if [[ -f $f && ! -L $f && -O $f ]]; then
+    jq -c 'if type == "array" then [.[] | strings] else [] end' <"$f" 2>/dev/null || echo "[]"
+  else
+    echo "[]"
+  fi
+}
 
 # Private directory for opaque context handles (0700 dir, 0600 files) so the
 # bar widget, dashboard, and notification actions never put private project
@@ -408,8 +437,8 @@ cmd_status() {
     if [[ -n $ACTIVE_DIR ]]; then
       ctx_id=$(save_context_handle "$current" "$ACTIVE_DIR" "$ACTIVE_SESSION")
     fi
-    # Pass private project, session, and last-handoff data over stdin, never in jq argv.
-    printf '%s\n%s\n%s\n' "$ACTIVE_DIR" "$ACTIVE_SESSION" "$(last_handoff_json)" | jq -scR \
+    # Pass private project, session, last-handoff, and approved-dirs data over stdin, never in jq argv.
+    printf '%s\n%s\n%s\n%s\n' "$ACTIVE_DIR" "$ACTIVE_SESSION" "$(last_handoff_json)" "$(approved_dirs_json)" | jq -scR \
       --argjson agents "$agents" --arg current "$current" --arg next "$next" \
       --arg contextId "$ctx_id" \
       --argjson alert "$alert" --argjson threshold "$threshold" \
@@ -417,6 +446,7 @@ cmd_status() {
       'split("\n") as $l
        | {version: $version, mode: $mode, threshold: $threshold, current: $current,
           activeDir: ($l[0] // ""), activeSession: ($l[1] // ""), contextId: $contextId,
+          approvedDirs: (($l[3] // "[]") | fromjson? // []),
           next: $next, alert: $alert, agents: $agents,
           lastHandoff: (($l[2] // "null") | fromjson? // null)}'
     return
@@ -1185,6 +1215,75 @@ cmd_transcript() {
   fi
 }
 
+cmd_approve() {
+  local mode="add" context="" raw="" target=""
+  while (($#)); do
+    case "$1" in
+    --context) context=${2:-}; shift 2 ;;
+    --toggle) mode="toggle"; shift ;;
+    --add-stdin) mode="add-stdin"; shift ;;
+    --remove-stdin) mode="remove-stdin"; shift ;;
+    *) die "unknown approve option: $1" ;;
+    esac
+  done
+  if [[ -n $context ]]; then
+    [[ $mode == add || $mode == toggle ]] || die "--context cannot be combined with stdin mode"
+    load_context_handle "$context" || die "unknown or expired context"
+    target=$(canon_dir "$CTX_DIR")
+    [[ -n $target ]] || die "context directory no longer exists"
+  elif [[ $mode == add-stdin ]]; then
+    IFS= read -r raw || true
+    [[ $raw == "~/"* ]] && raw="$HOME/${raw#"~/"}"
+    [[ $raw == "~" ]] && raw="$HOME"
+    target=$(canon_dir "$raw")
+    [[ -n $target ]] || die "directory not found"
+  elif [[ $mode == remove-stdin ]]; then
+    IFS= read -r raw || true
+    [[ -n $raw ]] || die "no directory given on stdin"
+    local expanded=$raw
+    [[ $expanded == "~/"* ]] && expanded="$HOME/${expanded#"~/"}"
+    [[ $expanded == "~" ]] && expanded="$HOME"
+    target=$(canon_dir "$expanded")
+    [[ -n $target ]] || target="$expanded"
+  else
+    die "specify --context HANDLE, --add-stdin, or --remove-stdin"
+  fi
+
+  local sdir cur tmp action
+  sdir=$(private_state_dir) || die "cannot access state directory"
+  cur=$(approved_dirs_json)
+  tmp=$(mktemp "$sdir/.approved-XXXXXX") || die "cannot write approved dirs"
+  # Pass current list and target over stdin only — never put project paths in jq argv.
+  if [[ $mode == remove-stdin ]]; then
+    printf '%s\n%s\n%s\n' "$cur" "$raw" "$target" | jq -scR \
+      'split("\n") as $l
+       | (($l[0] // "[]") | fromjson? // []) as $list
+       | ($l[1] // "") as $r | ($l[2] // "") as $t
+       | [$list[] | select(. != $r and . != $t)]' >"$tmp" || { rm -f "$tmp"; die "cannot update approved dirs"; }
+    action="removed"
+  elif [[ $mode == toggle ]]; then
+    if printf '%s\n%s\n' "$cur" "$target" | jq -seR \
+      'split("\n") as $l | (($l[0] // "[]") | fromjson? // []) | index($l[1] // "") != null' >/dev/null 2>&1; then
+      printf '%s\n%s\n' "$cur" "$target" | jq -scR \
+        'split("\n") as $l | (($l[0] // "[]") | fromjson? // []) | map(select(. != ($l[1] // "")))' >"$tmp" ||
+        { rm -f "$tmp"; die "cannot update approved dirs"; }
+      action="removed"
+    else
+      printf '%s\n%s\n' "$cur" "$target" | jq -scR \
+        'split("\n") as $l | ((($l[0] // "[]") | fromjson? // []) + [$l[1] // ""]) | unique | .[0:32]' >"$tmp" ||
+        { rm -f "$tmp"; die "cannot update approved dirs"; }
+      action="added"
+    fi
+  else
+    printf '%s\n%s\n' "$cur" "$target" | jq -scR \
+      'split("\n") as $l | ((($l[0] // "[]") | fromjson? // []) + [$l[1] // ""]) | unique | .[0:32]' >"$tmp" ||
+      { rm -f "$tmp"; die "cannot update approved dirs"; }
+    action="added"
+  fi
+  mv -fT "$tmp" "$sdir/approved-dirs.json" || { rm -f "$tmp"; die "cannot save approved dirs"; }
+  if [[ $action == added ]]; then echo "Approved project."; else echo "Removed approval."; fi
+}
+
 cmd_clean() {
   local dir="" context="" dir_stdin=false older_than=0
   while (($#)); do
@@ -1404,6 +1503,11 @@ while (($#)); do
   --max-age)
     [[ ${2:-} =~ ^[0-9]{1,4}$ ]] && ((10#${2} <= 3650)) || die "--max-age must be 0-3650 days"
     max_age_days=$((10#${2})); shift 2 ;;
+  --active-window)
+    [[ ${2:-} =~ ^[0-9]{1,4}$ ]] && ((10#${2} >= 5 && 10#${2} <= 1440)) || die "--active-window must be 5-1440 minutes"
+    active_window_min=$((10#${2}))
+    ACTIVE_WINDOW=$((active_window_min * 60))
+    shift 2 ;;
   -h | --help | help) usage; exit 0 ;;
   --version) echo "$VERSION"; exit 0 ;;
   *) break ;;
@@ -1414,6 +1518,7 @@ case "${1:-status}" in
 status) shift || true; cmd_status "$@" ;;
 pick) shift; cmd_pick "$@" ;;
 handoff) shift; cmd_handoff "$@" ;;
+approve) shift; cmd_approve "$@" ;;
 clean) shift; cmd_clean "$@" ;;
 log) shift; cmd_log "$@" ;;
 transcript) shift; cmd_transcript "$@" ;;

@@ -91,6 +91,7 @@ function parseWidgetSettings(raw, pluginId) {
     threshold: 90,
     order: "claude codex opencode pi",
     refreshSec: 30,
+    activeWindowMin: 120,
     autoHandoff: false,
     autoHandoffDirs: [],
     via: "t3",
@@ -117,6 +118,7 @@ function parseWidgetSettings(raw, pluginId) {
   if (!entry) return def
   var thr = Math.round(Number(entry.threshold))
   var ref = Math.round(Number(entry.refreshSec))
+  var win = Math.round(Number(entry.activeWindowMin))
   var age = Math.round(Number(entry.handoffMaxAgeDays))
   var ids = typeof entry.order === "string"
     ? entry.order.split(/\s+/).filter(function(id) { return validId(id) })
@@ -137,6 +139,7 @@ function parseWidgetSettings(raw, pluginId) {
     threshold: isFinite(thr) && thr >= 1 && thr <= 100 ? thr : 90,
     order: ids.length > 0 ? ids.slice(0, 16).join(" ") : def.order,
     refreshSec: isFinite(ref) ? Math.max(5, Math.min(600, ref)) : 30,
+    activeWindowMin: isFinite(win) && win >= 5 && win <= 1440 ? win : 120,
     autoHandoff: entry.autoHandoff === true,
     autoHandoffDirs: dirs,
     via: ["t3", "desktop", "terminal"].indexOf(via) >= 0 ? via : "t3",
@@ -168,6 +171,13 @@ function parseStatus(raw) {
   var activeDir = cleanDir(s.activeDir)
   var activeSession = activeDir !== "" ? text(s.activeSession, 500) : ""
   var contextId = activeDir !== "" && validContextId(s.contextId) ? s.contextId : ""
+  var approvedDirs = []
+  if (Array.isArray(s.approvedDirs)) {
+    for (var j = 0; j < s.approvedDirs.length && approvedDirs.length < 32; j++) {
+      var d = cleanDir(s.approvedDirs[j])
+      if (d !== "" && approvedDirs.indexOf(d) < 0) approvedDirs.push(d)
+    }
+  }
   return {
     mode: s.mode === "mock" ? "mock" : "real",
     threshold: pct(s.threshold) || 90,
@@ -175,6 +185,7 @@ function parseStatus(raw) {
     activeDir: activeDir,
     activeSession: activeSession,
     contextId: contextId,
+    approvedDirs: approvedDirs,
     next: next,
     alert: s.alert === true && current !== "",
     agents: agents,
@@ -219,10 +230,12 @@ function shouldNotify(status, lastKey) {
 function canAutoHandoff(status, approvedDirs, home) {
   if (!status || !status.alert || !status.next || !status.activeDir || !status.contextId) return false
   if (status.mode === "mock") return true
-  if (!Array.isArray(approvedDirs)) return false
   var h = cleanDir(home)
-  for (var i = 0; i < approvedDirs.length; i++) {
-    var d = cleanDir(approvedDirs[i], h)
+  var combined = []
+  if (Array.isArray(status.approvedDirs)) combined = combined.concat(status.approvedDirs)
+  if (Array.isArray(approvedDirs)) combined = combined.concat(approvedDirs)
+  for (var i = 0; i < combined.length; i++) {
+    var d = cleanDir(combined[i], h)
     if (d !== "" && d === status.activeDir) return true
   }
   return false
