@@ -156,6 +156,14 @@ In the panel, set `mock` to `true`, then use **Alpha → 95%** and **Hand off to
   (`~/.local/state/omarchy/agents/usage/`), so they are only as fresh as those.
 - The plugin changes no configuration on its own. Settings change only when you change them.
 
+## Agent Skill
+
+`skills/agent-relay/SKILL.md` teaches compatible coding agents (Claude Code,
+Codex, OpenCode, pi, Antigravity) how to check quota with `agent-relay status`,
+resume from `.relay/handoff.md`, and clean up with `agent-relay clean`. Copy or
+symlink `skills/agent-relay` into your agent's skills directory (for example
+`~/.agents/skills/agent-relay`).
+
 ## Development
 
 ```bash
