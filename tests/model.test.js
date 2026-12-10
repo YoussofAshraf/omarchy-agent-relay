@@ -1,8 +1,9 @@
 // Run: node tests/model.test.js
 const fs = require("fs")
+const vm = require("vm")
 const M = {}
 const src = fs.readFileSync(__dirname + "/../Model.js", "utf8").replace(".pragma library", "")
-new Function("exports", src + "\nObject.assign(exports,{text,validId,validMemory,validContextId,cleanDir,isHandoffPath,pct,parseStatus,parseLog,parseWidgetSettings,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,minutesSince,durationParts})")(M)
+vm.runInNewContext(src + "\nObject.assign(exports,{text,validId,validMemory,validContextId,cleanDir,isHandoffPath,pct,parseStatus,parseLog,parseWidgetSettings,find,targets,alertKey,shouldNotify,canAutoHandoff,minutesUntil,minutesSince,durationParts})", { exports: M })
 
 const ok = {
   mode: "mock", threshold: 90, current: "mock-alpha", activeDir: "/tmp/r", activeSession: "/tmp/s.jsonl", contextId: "0123456789abcdef01234567", next: "mock-beta", alert: true,

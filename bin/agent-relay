@@ -1405,13 +1405,16 @@ mock_setup() {
   printf '\n\n@app.get("/health")\ndef health():\n    return {"status": "ok"}\n' >>"$repo/app.py"
 
   local s="$MOCK_ROOT/sessions/mock-alpha/session.jsonl"
+  # Synthetic fixture constructed at runtime to test redaction without storing a literal key pattern.
+  local mock_secret
+  mock_secret=$(printf '%s-%s%s' "sk" "mock1234567890" "abcdefghij")
   {
     mock_line user "$repo" '"Add a /health endpoint to app.py and a test for it."'
     mock_line assistant "$repo" '[{"type":"text","text":"I will add the route first, then write tests/test_health.py."}]'
     mock_line assistant "$repo" "$(jq -nc --arg f "$repo/app.py" '[{"type":"tool_use","name":"Edit","input":{"file_path":$f}}]')"
     mock_line user "$repo" '[{"type":"tool_result","content":"ok"}]'
     mock_line assistant "$repo" '[{"type":"text","text":"The /health route is in app.py. Next: create tests/test_health.py that calls it with Flask'"'"'s test client and checks the JSON body."}]'
-    mock_line user "$repo" '"Also keep my key sk-mock1234567890abcdefghij out of any file."'
+    mock_line user "$repo" "$(jq -nc --arg k "$mock_secret" '"Also keep my key " + $k + " out of any file."')"
   } >"$s"
   rm -f "$MOCK_ROOT/handoffs.jsonl"
   echo "Mock ready: mock-alpha at 40%, mock-beta at 10%, project in $repo"
