@@ -1118,9 +1118,14 @@ cmd_handoff() {
     if [[ -n $mem ]]; then
       echo
       if [[ $mem == cachly ]]; then
-        echo "If the \`cachly\` MCP server is available, call \`session_start\` first to load"
-        echo "lessons from earlier sessions (why past fixes were made and which approaches"
-        echo "already failed), and record any new lessons when you finish."
+        echo "If the \`cachly\` MCP server is available:"
+        echo "1. Call \`session_start\` with focus set to this task, before reading any file."
+        echo "2. Store up to 3 decisions or failed approaches from \"The conversation so far\""
+        echo "   with \`learn_from_attempts\` (decisive fact first), so they outlive this handoff."
+        echo "3. Before your first edit, call \`smart_recall\` with one line about what you are"
+        echo "   about to do."
+        echo "4. When you finish, record new lessons with \`learn_from_attempts\` and call"
+        echo "   \`session_end\` with a one-line summary."
       else
         echo "If the \`$mem\` MCP server is available, load project lessons from earlier"
         echo "sessions (why past fixes were made and which approaches already failed) before"
@@ -1140,7 +1145,7 @@ cmd_handoff() {
 
   local prompt="Read .relay/handoff.md in this directory and continue the task it describes. Agent Relay wrote it because $from_name, the agent that started this task, is near its usage limit."
   if [[ $mem == cachly ]]; then
-    prompt+=" Also call session_start on the cachly MCP server if available to load prior session lessons."
+    prompt+=" Also, if the cachly MCP server is available, call session_start with this task as focus before anything else, and follow the cachly steps at the end of .relay/handoff.md."
   elif [[ -n $mem ]]; then
     prompt+=" Also load prior session lessons from the $mem MCP server if available."
   fi

@@ -450,13 +450,14 @@ MEMDIR="$FIX/memdir"; mkdir -p "$MEMDIR"
 relay handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" >/dev/null 2>&1
 check "memory: off by default" '! grep -q "MCP server" "$MEMDIR/.relay/handoff.md"'
 relay --memory cachly handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" >/dev/null 2>&1
-check "memory: cachly adds session_start guidance" 'grep -q "cachly" "$MEMDIR/.relay/handoff.md" && grep -q "session_start" "$MEMDIR/.relay/handoff.md"'
+check "memory: cachly adds session_start guidance" 'grep -q "cachly" "$MEMDIR/.relay/handoff.md" && grep -q "session_start\` with focus set to this task" "$MEMDIR/.relay/handoff.md"'
+check "memory: cachly lists all four steps" 'grep -q "learn_from_attempts" "$MEMDIR/.relay/handoff.md" && grep -q "smart_recall" "$MEMDIR/.relay/handoff.md" && grep -q "session_end" "$MEMDIR/.relay/handoff.md"'
 relay handoff --no-launch --from codex --to mock-beta --dir "$MEMDIR" --memory mem0 >/dev/null 2>&1
 check "memory: generic MCP name works on handoff" 'grep -q "mem0" "$MEMDIR/.relay/handoff.md" && ! grep -q "session_start" "$MEMDIR/.relay/handoff.md"'
 check "memory: rejects unsafe names" '! "$CLI" --memory "../evil" status && ! "$CLI" --memory "a b" status && ! "$CLI" --memory "-flag" status'
 fresh
 real --memory cachly handoff --from opencode --to claude --dir "$PROJ" >/dev/null 2>&1
-check "memory: launch prompt mentions cachly session_start" 'called t3 && grep -q "session_start on the cachly MCP server" "$CALLS/t3"'
+check "memory: launch prompt mentions cachly session_start" 'called t3 && grep -q "call session_start with this task as focus" "$CALLS/t3" && grep -q "cachly steps at the end of .relay/handoff.md" "$CALLS/t3"'
 
 # ---------- Optional age pruning (--max-age) and manual clean ----------
 
